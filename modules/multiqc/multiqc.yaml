@@ -1,0 +1,17 @@
+samtools/idxstats:
+  fn: '*.idxstats.*'
+samtools/flagstat:
+  fn: '*.flagstat.*'
+  contents: in total (QC-passed reads + QC-failed reads)
+samtools/stats:
+  fn: '*.samtools.stats.*'
+  contents: This file was produced by samtools stats
+bcftools/stats:
+  fn: '*.bcftools.stats.*'
+  contents: This file was produced by bcftools stats
+extra_fn_clean_exts:
+  - type: remove
+    pattern: .filtered
+remove_sections:
+  - bcftools-stats_variant_quality_plot
+  - bcftools-stats_indel_plot
