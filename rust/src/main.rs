@@ -1,10 +1,9 @@
 use clap::{Args, Parser, Subcommand};
-use flate2::Compression;
 use flate2::read::MultiGzDecoder;
-use flate2::write::GzEncoder;
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, BufWriter, Write};
+use std::path::Path;
 
 const IO_BUF_CAP: usize = 1 << 20;
 
@@ -28,14 +27,7 @@ fn open_write(path: &str) -> Box<dyn Write> {
         eprintln!("Error: Failed to create output file '{}': {}", path, err);
         std::process::exit(1);
     });
-    if path.ends_with(".gz") {
-        Box::new(BufWriter::with_capacity(
-            IO_BUF_CAP,
-            GzEncoder::new(file, Compression::default()),
-        ))
-    } else {
-        Box::new(BufWriter::with_capacity(IO_BUF_CAP, file))
-    }
+    Box::new(BufWriter::with_capacity(IO_BUF_CAP, file))
 }
 
 fn trim_newline(v: &mut Vec<u8>) {
@@ -448,6 +440,68 @@ fn write_counts_tsv(path: &str, counts: &HashMap<CountKey, u64>) {
     out.flush().expect("output flush error");
 }
 
+fn strip_suffix_ci_once(s: &str, suffix: &str) -> Option<String> {
+    let lower = s.to_ascii_lowercase();
+    if lower.ends_with(suffix) {
+        Some(s[..s.len().saturating_sub(suffix.len())].to_string())
+    } else {
+        None
+    }
+}
+
+fn strip_many_ci(mut s: String, suffixes: &[&str]) -> String {
+    loop {
+        let mut changed = false;
+        for suffix in suffixes {
+            if let Some(next) = strip_suffix_ci_once(&s, suffix) {
+                s = next;
+                changed = true;
+                break;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    s
+}
+
+fn derive_output_prefix(path: &str) -> String {
+    let base = Path::new(path)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(path)
+        .to_string();
+
+    let mut prefix = base;
+    prefix = strip_many_ci(prefix, &[".gz"]);
+    prefix = strip_many_ci(prefix, &[".fastq", ".fq", ".tsv", ".txt"]);
+    prefix = strip_many_ci(
+        prefix,
+        &[
+            ".parsed",
+            ".collapsed",
+            ".called",
+            ".calls",
+            ".r1",
+            "_r1",
+            "-r1",
+            ".r2",
+            "_r2",
+            "-r2",
+        ],
+    );
+    if prefix.is_empty() {
+        "ironthrone".to_string()
+    } else {
+        prefix
+    }
+}
+
+fn stage_output_path(prefix: &str, stage: &str) -> String {
+    format!("{prefix}.{stage}.tsv")
+}
+
 fn read_counts_tsv(path: &str) -> HashMap<CountKey, u64> {
     let reader = open_read(path);
     let mut counts: HashMap<CountKey, u64> = HashMap::with_capacity(2048);
@@ -746,11 +800,11 @@ struct ParseCommand {
     input: ParseInputArgs,
 
     #[arg(
+        short = 'o',
         long,
-        required = true,
-        help = "output TSV(.gz) with barcode,umi,target,count"
+        help = "output prefix for stage files (default: basename derived from --r1)"
     )]
-    out: String,
+    output_prefix: Option<String>,
 
     #[arg(long, help = "print unmatched read categories to stderr")]
     report_unmatched: bool,
@@ -761,12 +815,16 @@ struct CollapseCommand {
     #[arg(
         long,
         required = true,
-        help = "input parse TSV(.gz) with barcode,umi,target,count"
+        help = "input parse TSV with barcode,umi,target,count"
     )]
     input: String,
 
-    #[arg(long, required = true, help = "output collapsed TSV(.gz)")]
-    out: String,
+    #[arg(
+        short = 'o',
+        long,
+        help = "output prefix for stage files (default: basename derived from --input)"
+    )]
+    output_prefix: Option<String>,
 
     #[arg(
         long,
@@ -784,11 +842,12 @@ struct RunCommand {
     #[command(flatten)]
     input: ParseInputArgs,
 
-    #[arg(long, required = true, help = "output collapsed TSV(.gz)")]
-    out: String,
-
-    #[arg(long, help = "optional output path for uncollapsed parse TSV(.gz)")]
-    parse_out: Option<String>,
+    #[arg(
+        short = 'o',
+        long,
+        help = "output prefix for stage files (default: basename derived from --r1)"
+    )]
+    output_prefix: Option<String>,
 
     #[arg(long, help = "print unmatched read categories to stderr")]
     report_unmatched: bool,
@@ -822,31 +881,46 @@ fn main() {
     let cli = Cli::parse();
     match cli.command {
         Commands::Parse(cmd) => {
+            let prefix = cmd
+                .output_prefix
+                .unwrap_or_else(|| derive_output_prefix(&cmd.input.r1));
+            let parsed_out = stage_output_path(&prefix, "parsed");
             let parse_inputs: ParseInputs = cmd.input.into();
             let parse_result = parse_fastqs(&parse_inputs);
-            write_counts_tsv(&cmd.out, &parse_result.tuple_counts);
+            write_counts_tsv(&parsed_out, &parse_result.tuple_counts);
             report_parse_summary(&parse_result.stats, cmd.report_unmatched);
+            eprintln!("[output] {}", parsed_out);
         }
         Commands::Collapse(cmd) => {
+            let prefix = cmd
+                .output_prefix
+                .unwrap_or_else(|| derive_output_prefix(&cmd.input));
+            let collapsed_out = stage_output_path(&prefix, "collapsed");
             let raw_counts = read_counts_tsv(&cmd.input);
             let (collapsed_counts, collapse_stats) =
                 collapse_counts(raw_counts, cmd.umi_max_distance);
-            write_counts_tsv(&cmd.out, &collapsed_counts);
+            write_counts_tsv(&collapsed_out, &collapsed_counts);
             report_collapse_summary(&collapse_stats, cmd.umi_max_distance, cmd.report_collapse);
+            eprintln!("[output] {}", collapsed_out);
         }
         Commands::Run(cmd) => {
+            let prefix = cmd
+                .output_prefix
+                .unwrap_or_else(|| derive_output_prefix(&cmd.input.r1));
+            let parsed_out = stage_output_path(&prefix, "parsed");
+            let collapsed_out = stage_output_path(&prefix, "collapsed");
+
             let parse_inputs: ParseInputs = cmd.input.into();
             let parse_result = parse_fastqs(&parse_inputs);
             report_parse_summary(&parse_result.stats, cmd.report_unmatched);
-
-            if let Some(parse_out_path) = cmd.parse_out.as_deref() {
-                write_counts_tsv(parse_out_path, &parse_result.tuple_counts);
-            }
+            write_counts_tsv(&parsed_out, &parse_result.tuple_counts);
+            eprintln!("[output] {}", parsed_out);
 
             let (collapsed_counts, collapse_stats) =
                 collapse_counts(parse_result.tuple_counts, cmd.umi_max_distance);
-            write_counts_tsv(&cmd.out, &collapsed_counts);
+            write_counts_tsv(&collapsed_out, &collapsed_counts);
             report_collapse_summary(&collapse_stats, cmd.umi_max_distance, cmd.report_collapse);
+            eprintln!("[output] {}", collapsed_out);
         }
     }
 }
@@ -936,6 +1010,18 @@ mod tests {
     fn parse_r2_detects_primer_mismatch() {
         let err = parse_r2(b"XRIMERCONSTGTA", b"PRIMER", 5, 3).expect_err("expected mismatch");
         assert_eq!(err, DropReason::PrimerMismatch);
+    }
+
+    #[test]
+    fn derive_output_prefix_from_fastq_path() {
+        let prefix = derive_output_prefix("test/test.R1.fastq.gz");
+        assert_eq!(prefix, "test");
+    }
+
+    #[test]
+    fn derive_output_prefix_from_stage_file() {
+        let prefix = derive_output_prefix("/tmp/sample.parsed.tsv");
+        assert_eq!(prefix, "sample");
     }
 
     #[test]
