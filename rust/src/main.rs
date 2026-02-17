@@ -1,4 +1,4 @@
-use clap::Parser;
+use clap::{Args, Parser, Subcommand};
 use flate2::Compression;
 use flate2::read::MultiGzDecoder;
 use flate2::write::GzEncoder;
@@ -14,7 +14,10 @@ fn open_read(path: &str) -> Box<dyn BufRead> {
         std::process::exit(1);
     });
     if path.ends_with(".gz") {
-        Box::new(BufReader::with_capacity(IO_BUF_CAP, MultiGzDecoder::new(file)))
+        Box::new(BufReader::with_capacity(
+            IO_BUF_CAP,
+            MultiGzDecoder::new(file),
+        ))
     } else {
         Box::new(BufReader::with_capacity(IO_BUF_CAP, file))
     }
@@ -314,57 +317,39 @@ fn parse_r2(
     Ok(seq[target_start..target_start + target_len].to_vec())
 }
 
-#[derive(Parser, Debug)]
-#[command(
-    version,
-    about = "Count barcode/UMI/target tuples from paired FASTQ where R1=[BC][UMI], R2=[primer][constant][target]"
-)]
-struct Args {
-    #[arg(long, required = true, help = "R1 FASTQ(.gz) with [BC][UMI]")]
+#[derive(Debug)]
+struct ParseInputs {
     r1: String,
-
-    #[arg(long, required = true, help = "R2 FASTQ(.gz) with [GoT Primer][Constant][Target]")]
     r2: String,
-
-    #[arg(long, required = true, help = "barcode whitelist file")]
     whitelist: String,
-
-    #[arg(long, required = true, help = "GoT primer sequence expected at start of R2")]
     primer: String,
-
-    #[arg(long, required = true, help = "length of constant region after primer in R2")]
     constant: usize,
-
-    #[arg(long, default_value_t = 12, help = "UMI length")]
     umi_len: usize,
-
-    #[arg(long, default_value_t = 3, help = "target length")]
     target_len: usize,
-
-    #[arg(
-        long,
-        default_value_t = 1,
-        help = "max barcode Hamming edits for whitelist correction"
-    )]
     barcode_mismatches: usize,
-
-    #[arg(long, required = true, help = "output TSV(.gz) with barcode,umi,target,count")]
-    out: String,
-
-    #[arg(long, help = "print unmatched read categories to stderr")]
-    report_unmatched: bool,
 }
 
-fn main() {
-    let args = Args::parse();
+#[derive(Debug)]
+struct ParseStats {
+    n_in: u64,
+    matched_count: u64,
+    dropped_count: u64,
+    drop_counts: HashMap<DropReason, u64>,
+}
 
-    let (whitelist, barcode_len) = load_whitelist(&args.whitelist);
-    let mut primer = args.primer.into_bytes();
+#[derive(Debug)]
+struct ParseResult {
+    tuple_counts: HashMap<CountKey, u64>,
+    stats: ParseStats,
+}
+
+fn parse_fastqs(inputs: &ParseInputs) -> ParseResult {
+    let (whitelist, barcode_len) = load_whitelist(&inputs.whitelist);
+    let mut primer = inputs.primer.as_bytes().to_vec();
     uppercase_ascii_in_place(&mut primer);
 
-    let mut r1_reader = open_read(&args.r1);
-    let mut r2_reader = open_read(&args.r2);
-    let mut out = open_write(&args.out);
+    let mut r1_reader = open_read(&inputs.r1);
+    let mut r2_reader = open_read(&inputs.r2);
 
     let mut tuple_counts: HashMap<CountKey, u64> = HashMap::with_capacity(2048);
     let mut drop_counts: HashMap<DropReason, u64> = HashMap::new();
@@ -396,9 +381,9 @@ fn main() {
         let (barcode, umi) = match parse_r1(
             &r1_record.seq,
             barcode_len,
-            args.umi_len,
+            inputs.umi_len,
             &whitelist,
-            args.barcode_mismatches,
+            inputs.barcode_mismatches,
             &mut match_ctx,
         ) {
             Ok(parsed) => parsed,
@@ -409,7 +394,7 @@ fn main() {
             }
         };
 
-        let target = match parse_r2(&r2_record.seq, &primer, args.constant, args.target_len) {
+        let target = match parse_r2(&r2_record.seq, &primer, inputs.constant, inputs.target_len) {
             Ok(target) => target,
             Err(reason) => {
                 dropped_count += 1;
@@ -427,7 +412,20 @@ fn main() {
         *tuple_counts.entry(key).or_insert(0) += 1;
     }
 
-    let mut rows: Vec<(CountKey, u64)> = tuple_counts.into_iter().collect();
+    ParseResult {
+        tuple_counts,
+        stats: ParseStats {
+            n_in,
+            matched_count,
+            dropped_count,
+            drop_counts,
+        },
+    }
+}
+
+fn write_counts_tsv(path: &str, counts: &HashMap<CountKey, u64>) {
+    let mut out = open_write(path);
+    let mut rows: Vec<_> = counts.iter().collect();
     rows.sort_by(|a, b| {
         a.0.barcode
             .cmp(&b.0.barcode)
@@ -448,22 +446,407 @@ fn main() {
         .expect("output write error");
     }
     out.flush().expect("output flush error");
+}
 
-    let yield_pct = if n_in == 0 {
+fn read_counts_tsv(path: &str) -> HashMap<CountKey, u64> {
+    let reader = open_read(path);
+    let mut counts: HashMap<CountKey, u64> = HashMap::with_capacity(2048);
+    let mut saw_nonempty = false;
+
+    for (line_no, line) in reader.lines().enumerate() {
+        let line = line.unwrap_or_else(|err| {
+            eprintln!(
+                "Error: failed to read '{}' at line {}: {}",
+                path,
+                line_no + 1,
+                err
+            );
+            std::process::exit(1);
+        });
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+
+        if !saw_nonempty && trimmed.eq_ignore_ascii_case("barcode\tumi\ttarget\tcount") {
+            saw_nonempty = true;
+            continue;
+        }
+        saw_nonempty = true;
+
+        let mut parts = trimmed.split('\t');
+        let (Some(barcode_s), Some(umi_s), Some(target_s), Some(count_s), None) = (
+            parts.next(),
+            parts.next(),
+            parts.next(),
+            parts.next(),
+            parts.next(),
+        ) else {
+            eprintln!(
+                "Error: expected 4 tab-separated columns in '{}', line {}",
+                path,
+                line_no + 1
+            );
+            std::process::exit(1);
+        };
+
+        let mut barcode = barcode_s.as_bytes().to_vec();
+        let mut umi = umi_s.as_bytes().to_vec();
+        let mut target = target_s.as_bytes().to_vec();
+        uppercase_ascii_in_place(&mut barcode);
+        uppercase_ascii_in_place(&mut umi);
+        uppercase_ascii_in_place(&mut target);
+
+        let count = count_s.parse::<u64>().unwrap_or_else(|err| {
+            eprintln!(
+                "Error: invalid count '{}' in '{}', line {}: {}",
+                count_s,
+                path,
+                line_no + 1,
+                err
+            );
+            std::process::exit(1);
+        });
+
+        let key = CountKey {
+            barcode,
+            umi,
+            target,
+        };
+        *counts.entry(key).or_insert(0) += count;
+    }
+
+    counts
+}
+
+fn hamming_within(a: &[u8], b: &[u8], max_distance: usize) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut dist = 0usize;
+    for (x, y) in a.iter().zip(b.iter()) {
+        if x != y {
+            dist += 1;
+            if dist > max_distance {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+#[derive(Debug, Default)]
+struct CollapseStats {
+    barcodes: u64,
+    umis_before: u64,
+    umis_after: u64,
+    components_collapsed: u64,
+    merged_umis: u64,
+}
+
+fn collapse_counts(
+    raw_counts: HashMap<CountKey, u64>,
+    max_distance: usize,
+) -> (HashMap<CountKey, u64>, CollapseStats) {
+    let mut by_barcode: HashMap<Vec<u8>, HashMap<Vec<u8>, HashMap<Vec<u8>, u64>>> = HashMap::new();
+    for (key, count) in raw_counts {
+        let umi_map = by_barcode.entry(key.barcode).or_default();
+        let target_map = umi_map.entry(key.umi).or_default();
+        *target_map.entry(key.target).or_insert(0) += count;
+    }
+
+    let mut collapsed: HashMap<CountKey, u64> = HashMap::with_capacity(2048);
+    let mut stats = CollapseStats::default();
+
+    for (barcode, umi_map) in by_barcode {
+        stats.barcodes += 1;
+
+        let mut umi_ids: Vec<Vec<u8>> = umi_map.keys().cloned().collect();
+        umi_ids.sort();
+
+        stats.umis_before += umi_ids.len() as u64;
+        if umi_ids.is_empty() {
+            continue;
+        }
+
+        let total_reads: Vec<u64> = umi_ids
+            .iter()
+            .map(|umi| umi_map.get(umi).expect("UMI key must exist").values().sum())
+            .collect();
+
+        let mut seen = vec![false; umi_ids.len()];
+        for i in 0..umi_ids.len() {
+            if seen[i] {
+                continue;
+            }
+
+            let mut stack = vec![i];
+            let mut component = Vec::new();
+            while let Some(idx) = stack.pop() {
+                if seen[idx] {
+                    continue;
+                }
+                seen[idx] = true;
+                component.push(idx);
+
+                for j in 0..umi_ids.len() {
+                    if seen[j] {
+                        continue;
+                    }
+                    if hamming_within(&umi_ids[idx], &umi_ids[j], max_distance) {
+                        stack.push(j);
+                    }
+                }
+            }
+
+            stats.umis_after += 1;
+            if component.len() > 1 {
+                stats.components_collapsed += 1;
+            }
+
+            let mut representative = component[0];
+            for &idx in &component[1..] {
+                if total_reads[idx] > total_reads[representative]
+                    || (total_reads[idx] == total_reads[representative]
+                        && umi_ids[idx] < umi_ids[representative])
+                {
+                    representative = idx;
+                }
+            }
+
+            let rep_umi = umi_ids[representative].clone();
+            let mut merged_targets: HashMap<Vec<u8>, u64> = HashMap::new();
+            for &idx in &component {
+                for (target, count) in umi_map
+                    .get(&umi_ids[idx])
+                    .expect("UMI key must exist during merge")
+                {
+                    *merged_targets.entry(target.clone()).or_insert(0) += *count;
+                }
+            }
+
+            for (target, count) in merged_targets {
+                let key = CountKey {
+                    barcode: barcode.clone(),
+                    umi: rep_umi.clone(),
+                    target,
+                };
+                *collapsed.entry(key).or_insert(0) += count;
+            }
+        }
+    }
+
+    stats.merged_umis = stats.umis_before.saturating_sub(stats.umis_after);
+    (collapsed, stats)
+}
+
+fn report_parse_summary(stats: &ParseStats, report_unmatched: bool) {
+    let yield_pct = if stats.n_in == 0 {
         0.0
     } else {
-        (matched_count as f64 / n_in as f64) * 100.0
+        (stats.matched_count as f64 / stats.n_in as f64) * 100.0
     };
     eprintln!(
-        "[done] read_pairs={} matched={} dropped={} yield={:.2}%",
-        n_in, matched_count, dropped_count, yield_pct
+        "[parse] read_pairs={} matched={} dropped={} yield={:.2}%",
+        stats.n_in, stats.matched_count, stats.dropped_count, yield_pct
     );
 
-    if args.report_unmatched {
-        let mut reasons: Vec<_> = drop_counts.into_iter().collect();
-        reasons.sort_by_key(|(reason, _)| *reason);
+    if report_unmatched {
+        let mut reasons: Vec<_> = stats.drop_counts.iter().collect();
+        reasons.sort_by_key(|(reason, _)| **reason);
         for (reason, count) in reasons {
             eprintln!("{}\t{}", reason.as_str(), count);
+        }
+    }
+}
+
+fn report_collapse_summary(stats: &CollapseStats, max_distance: usize, report_details: bool) {
+    let reduction_pct = if stats.umis_before == 0 {
+        0.0
+    } else {
+        (stats.merged_umis as f64 / stats.umis_before as f64) * 100.0
+    };
+
+    eprintln!(
+        "[collapse] barcodes={} umi_before={} umi_after={} merged={} reduction={:.2}% max_distance={}",
+        stats.barcodes,
+        stats.umis_before,
+        stats.umis_after,
+        stats.merged_umis,
+        reduction_pct,
+        max_distance
+    );
+
+    if report_details {
+        eprintln!("components_collapsed\t{}", stats.components_collapsed);
+    }
+}
+
+#[derive(Args, Debug, Clone)]
+struct ParseInputArgs {
+    #[arg(long, required = true, help = "R1 FASTQ(.gz) with [BC][UMI]")]
+    r1: String,
+
+    #[arg(
+        long,
+        required = true,
+        help = "R2 FASTQ(.gz) with [GoT Primer][Constant][Target]"
+    )]
+    r2: String,
+
+    #[arg(long, required = true, help = "barcode whitelist file")]
+    whitelist: String,
+
+    #[arg(
+        long,
+        required = true,
+        help = "GoT primer sequence expected at start of R2"
+    )]
+    primer: String,
+
+    #[arg(
+        long,
+        required = true,
+        help = "length of constant region after primer in R2"
+    )]
+    constant: usize,
+
+    #[arg(long, default_value_t = 12, help = "UMI length")]
+    umi_len: usize,
+
+    #[arg(long, default_value_t = 3, help = "target length")]
+    target_len: usize,
+
+    #[arg(
+        long,
+        default_value_t = 1,
+        help = "max barcode Hamming edits for whitelist correction"
+    )]
+    barcode_mismatches: usize,
+}
+
+impl From<ParseInputArgs> for ParseInputs {
+    fn from(value: ParseInputArgs) -> Self {
+        Self {
+            r1: value.r1,
+            r2: value.r2,
+            whitelist: value.whitelist,
+            primer: value.primer,
+            constant: value.constant,
+            umi_len: value.umi_len,
+            target_len: value.target_len,
+            barcode_mismatches: value.barcode_mismatches,
+        }
+    }
+}
+
+#[derive(Args, Debug)]
+struct ParseCommand {
+    #[command(flatten)]
+    input: ParseInputArgs,
+
+    #[arg(
+        long,
+        required = true,
+        help = "output TSV(.gz) with barcode,umi,target,count"
+    )]
+    out: String,
+
+    #[arg(long, help = "print unmatched read categories to stderr")]
+    report_unmatched: bool,
+}
+
+#[derive(Args, Debug)]
+struct CollapseCommand {
+    #[arg(
+        long,
+        required = true,
+        help = "input parse TSV(.gz) with barcode,umi,target,count"
+    )]
+    input: String,
+
+    #[arg(long, required = true, help = "output collapsed TSV(.gz)")]
+    out: String,
+
+    #[arg(
+        long,
+        default_value_t = 1,
+        help = "max UMI Hamming distance for collapsing"
+    )]
+    umi_max_distance: usize,
+
+    #[arg(long, help = "print additional collapse diagnostics to stderr")]
+    report_collapse: bool,
+}
+
+#[derive(Args, Debug)]
+struct RunCommand {
+    #[command(flatten)]
+    input: ParseInputArgs,
+
+    #[arg(long, required = true, help = "output collapsed TSV(.gz)")]
+    out: String,
+
+    #[arg(long, help = "optional output path for uncollapsed parse TSV(.gz)")]
+    parse_out: Option<String>,
+
+    #[arg(long, help = "print unmatched read categories to stderr")]
+    report_unmatched: bool,
+
+    #[arg(
+        long,
+        default_value_t = 1,
+        help = "max UMI Hamming distance for collapsing"
+    )]
+    umi_max_distance: usize,
+
+    #[arg(long, help = "print additional collapse diagnostics to stderr")]
+    report_collapse: bool,
+}
+
+#[derive(Subcommand, Debug)]
+enum Commands {
+    Run(RunCommand),
+    Parse(ParseCommand),
+    Collapse(CollapseCommand),
+}
+
+#[derive(Parser, Debug)]
+#[command(version, about = "Parse GoT FASTQs and collapse UMIs.")]
+struct Cli {
+    #[command(subcommand)]
+    command: Commands,
+}
+
+fn main() {
+    let cli = Cli::parse();
+    match cli.command {
+        Commands::Parse(cmd) => {
+            let parse_inputs: ParseInputs = cmd.input.into();
+            let parse_result = parse_fastqs(&parse_inputs);
+            write_counts_tsv(&cmd.out, &parse_result.tuple_counts);
+            report_parse_summary(&parse_result.stats, cmd.report_unmatched);
+        }
+        Commands::Collapse(cmd) => {
+            let raw_counts = read_counts_tsv(&cmd.input);
+            let (collapsed_counts, collapse_stats) =
+                collapse_counts(raw_counts, cmd.umi_max_distance);
+            write_counts_tsv(&cmd.out, &collapsed_counts);
+            report_collapse_summary(&collapse_stats, cmd.umi_max_distance, cmd.report_collapse);
+        }
+        Commands::Run(cmd) => {
+            let parse_inputs: ParseInputs = cmd.input.into();
+            let parse_result = parse_fastqs(&parse_inputs);
+            report_parse_summary(&parse_result.stats, cmd.report_unmatched);
+
+            if let Some(parse_out_path) = cmd.parse_out.as_deref() {
+                write_counts_tsv(parse_out_path, &parse_result.tuple_counts);
+            }
+
+            let (collapsed_counts, collapse_stats) =
+                collapse_counts(parse_result.tuple_counts, cmd.umi_max_distance);
+            write_counts_tsv(&cmd.out, &collapsed_counts);
+            report_collapse_summary(&collapse_stats, cmd.umi_max_distance, cmd.report_collapse);
         }
     }
 }
@@ -474,6 +857,37 @@ mod tests {
 
     fn set(items: &[&[u8]]) -> HashSet<Vec<u8>> {
         items.iter().map(|item| item.to_vec()).collect()
+    }
+
+    fn make_counts(items: &[(&[u8], &[u8], &[u8], u64)]) -> HashMap<CountKey, u64> {
+        let mut out = HashMap::new();
+        for (barcode, umi, target, count) in items {
+            out.insert(
+                CountKey {
+                    barcode: (*barcode).to_vec(),
+                    umi: (*umi).to_vec(),
+                    target: (*target).to_vec(),
+                },
+                *count,
+            );
+        }
+        out
+    }
+
+    fn count_for(
+        counts: &HashMap<CountKey, u64>,
+        barcode: &[u8],
+        umi: &[u8],
+        target: &[u8],
+    ) -> u64 {
+        counts
+            .get(&CountKey {
+                barcode: barcode.to_vec(),
+                umi: umi.to_vec(),
+                target: target.to_vec(),
+            })
+            .copied()
+            .unwrap_or(0)
     }
 
     #[test]
@@ -513,8 +927,8 @@ mod tests {
 
     #[test]
     fn parse_r2_extracts_target() {
-        let target = parse_r2(b"PRIMERCONSTGTA", b"PRIMER", 5, 3)
-            .expect("R2 should parse successfully");
+        let target =
+            parse_r2(b"PRIMERCONSTGTA", b"PRIMER", 5, 3).expect("R2 should parse successfully");
         assert_eq!(target, b"GTA".to_vec());
     }
 
@@ -522,5 +936,41 @@ mod tests {
     fn parse_r2_detects_primer_mismatch() {
         let err = parse_r2(b"XRIMERCONSTGTA", b"PRIMER", 5, 3).expect_err("expected mismatch");
         assert_eq!(err, DropReason::PrimerMismatch);
+    }
+
+    #[test]
+    fn collapse_merges_near_umis_within_barcode() {
+        let raw = make_counts(&[
+            (b"BC1", b"AAAA", b"WT", 2),
+            (b"BC1", b"AAAT", b"WT", 3),
+            (b"BC1", b"CCCC", b"MUT", 1),
+            (b"BC2", b"AAAA", b"WT", 2),
+        ]);
+        let (collapsed, stats) = collapse_counts(raw, 1);
+
+        assert_eq!(stats.barcodes, 2);
+        assert_eq!(stats.umis_before, 4);
+        assert_eq!(stats.umis_after, 3);
+        assert_eq!(stats.merged_umis, 1);
+        assert_eq!(count_for(&collapsed, b"BC1", b"AAAT", b"WT"), 5);
+        assert_eq!(count_for(&collapsed, b"BC1", b"CCCC", b"MUT"), 1);
+        assert_eq!(count_for(&collapsed, b"BC2", b"AAAA", b"WT"), 2);
+        assert_eq!(count_for(&collapsed, b"BC1", b"AAAA", b"WT"), 0);
+    }
+
+    #[test]
+    fn collapse_preserves_target_breakdown() {
+        let raw = make_counts(&[
+            (b"BC1", b"AAAA", b"WT", 8),
+            (b"BC1", b"AAAA", b"MUT", 2),
+            (b"BC1", b"AAAT", b"WT", 2),
+            (b"BC1", b"AAAT", b"MUT", 16),
+        ]);
+        let (collapsed, stats) = collapse_counts(raw, 1);
+
+        assert_eq!(stats.umis_before, 2);
+        assert_eq!(stats.umis_after, 1);
+        assert_eq!(count_for(&collapsed, b"BC1", b"AAAT", b"WT"), 10);
+        assert_eq!(count_for(&collapsed, b"BC1", b"AAAT", b"MUT"), 18);
     }
 }
