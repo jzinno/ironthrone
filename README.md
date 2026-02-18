@@ -1,3 +1,4 @@
+[![Docker Build](https://github.com/jzinno/ironthrone/actions/workflows/docker-build.yml/badge.svg)](https://github.com/jzinno/ironthrone/actions/workflows/docker-build.yml)
 # IronThrone
 
 IronThrone is a single-cell GoT-style pipeline for:
