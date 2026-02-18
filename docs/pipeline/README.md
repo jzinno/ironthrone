@@ -115,6 +115,7 @@ Intended for SLURM + Singularity execution.
   - Singularity enabled with auto-mounts
   - image: `docker://zinno/ironthrone:0.2.0`
   - cache dir: `${HOME}/.singularity/singularity_images_nextflow`
+  - bind options currently mount `${projectDir}/..` (with `--nv` when GPU is requested)
 - Retry/cache behavior:
   - retries on selected exit codes, `maxRetries = 2`, `cache = 'lenient'`
 - Label resources:
@@ -207,4 +208,3 @@ This calls `rust/target/release/ironthrone run ...` directly and is useful for q
 2. `params.barcode_hamming_distance` is defined but not used by current Nextflow modules.
 3. Genotyper thresholds/options are currently hardcoded to `genotype.py` defaults in the module invocation; they are not exposed as pipeline params yet.
 4. MultiQC input collection is currently wired only from `FastP.out.json`; additional pipeline artifacts are not yet added to the file list.
-5. `standard` profile uses `${ref_bundle}` in `containerOptions`, but `ref_bundle` is not defined in the current `params` block.
