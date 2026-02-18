@@ -11,6 +11,7 @@ RUN apt-get update && apt-get install -y \
     build-essential \
     zlib1g-dev \
     libhts-dev \
+    curl \
     && rm -rf /var/lib/apt/lists/*
 
 # Install Rust via rustup (system cargo is too old for v4 lockfiles)
