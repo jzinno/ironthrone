@@ -8,9 +8,6 @@ workflow {
     IronThrone(FastP.out.trimmed)
     Genotype(IronThrone.out.collapsed)
     FastP.out.json
-        .mix(
-            ...any others to be added...
-        ).map { file -> file.toString() }
     .collectFile(name: 'multiqc_input_files.txt', newLine: true)
     .set { multiqc_files }
     MultiQC(multiqc_files)
