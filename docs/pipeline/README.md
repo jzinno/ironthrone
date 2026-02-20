@@ -17,19 +17,27 @@ Everything below describes the intended behavior of the current files and identi
 High-level flow:
 
 1. `FastP` trims paired FASTQs.
-2. `IronThrone` parses + UMI-collapses trimmed reads.
+2. `IronThrone` parses + UMI-collapses trimmed reads and emits R1 barcode/UMI counts.
 3. `Genotype` calls UMI and cell genotypes from collapsed TSV.
-4. `MultiQC` builds a report from a collected file list (currently only wired to FastP JSON output).
+4. `IronQC` creates sequencing saturation QC from `FastP` JSON + R1 barcode/UMI counts + collapsed mapped counts (including a barcode-rank panel in the HTML dashboard).
+5. `MultiQC` builds a report from a collected file list (currently only wired to FastP JSON output).
 
 Logical graph:
 
-```text
-params.input_r1 + params.input_r2
-  -> FastP
-       -> trimmed R1/R2 -> IronThrone
-       -> FastP JSON ---\
-                         -> collect file list -> MultiQC
-IronThrone collapsed TSV -> Genotype
+```mermaid
+flowchart TD
+  inputs["params.input_r1 + params.input_r2"] --> fastp["FastP"]
+  fastp --> trimmed["trimmed R1/R2"]
+  trimmed --> ironthrone["IronThrone"]
+  fastp --> fastp_json["FastP JSON"]
+  ironthrone --> r1_counts["R1 UMI counts"]
+  ironthrone --> collapsed["collapsed TSV"]
+  fastp_json --> ironqc["IronQC"]
+  r1_counts --> ironqc
+  collapsed --> ironqc
+  fastp_json --> collect["collect file list"]
+  collect --> multiqc["MultiQC"]
+  collapsed --> genotype["Genotype"]
 ```
 
 ## Module Reference
@@ -51,11 +59,12 @@ IronThrone collapsed TSV -> Genotype
 
 - Input: trimmed FASTQ pair from `FastP`
 - Runs:
-  - `ironthrone run --r1 ... --r2 ... --whitelist ... --primer ... --constant ... --umi-max-distance ... --report-unmatched --report-collapse`
+  - `ironthrone run --r1 ... --r2 ... --whitelist ... --primer ... --primer-max-distance ... --constant ... --barcode-max-distance ... --umi-max-distance ... --report-unmatched --report-collapse`
 - Published to: `${params.out}/ironthrone` (symlink mode)
 - Outputs:
   - `<prefix>.parsed.tsv` (emitted as `parsed`)
   - `<prefix>.collapsed.tsv` (emitted as `collapsed`)
+  - `<prefix>.r1_umi_counts.tsv` (emitted as `r1_umi_counts`)
 
 ### `Genotype` (`modules/python/main.nf`)
 
@@ -67,6 +76,21 @@ IronThrone collapsed TSV -> Genotype
   - `<prefix>.genotype.umi_calls.tsv` (emitted as `umi_calls`)
   - `<prefix>.genotype.cell_calls.tsv` (emitted as `cell_calls`)
   - `<prefix>.genotype.summary.tsv` (emitted as `summary`)
+
+### `IronQC` (`modules/python/main.nf`)
+
+- Inputs:
+  - `FastP` JSON report
+  - `IronThrone` R1 barcode/UMI counts TSV
+  - `IronThrone` collapsed TSV
+- Runs:
+  - `uv run modules/python/ironqc.py --umi-counts <r1_umi_counts> --collapsed <collapsed> --fastp-json <fastp_json> --output-prefix <prefix>`
+- Published to: `${params.out}/qc` (symlink mode)
+- Outputs:
+  - `<prefix>.qc.ironqc.png` (emitted as `ironqc_plot`)
+  - `<prefix>.qc.ironqc.tsv` (emitted as `ironqc_table`)
+  - `<prefix>.qc.ironqc.summary.tsv` (emitted as `ironqc_summary`)
+  - `<prefix>.qc.ironqc.html` (emitted as `ironqc_dashboard`; includes saturation + barcode-rank panels)
 
 ### `MultiQC` (`modules/multiqc/main.nf`)
 
@@ -87,9 +111,10 @@ Current `params` block:
 | `input_r2` | `${projectDir}/../test/test.R2.fastq.gz` | `FastP` | Paired-end R2 input |
 | `barcodes` | `${projectDir}/../barcodes/example-subset-10Xv3-barcodes.txt` | `IronThrone` | Whitelist passed as `--whitelist` |
 | `primer` | `CGCCCCATCTTCATCATCACTGAGTACA` | `IronThrone` | Passed as `--primer` |
+| `primer_max_distance` | `0` | `IronThrone` | Passed as `--primer-max-distance` |
 | `constant_len` | `11` | `IronThrone` | Passed as `--constant` |
+| `barcode_max_distance` | `1` | `IronThrone` | Passed as `--barcode-max-distance` |
 | `umi_max_distance` | `1` | `IronThrone` | Passed as `--umi-max-distance` |
-| `barcode_hamming_distance` | `1` | _(currently unused)_ | Defined but not passed by current workflow/modules |
 | `sample` | `test` | `MultiQC` | Determines output report filename |
 | `out` | `output` | all modules | Root publish directory |
 
@@ -113,7 +138,7 @@ Intended for SLURM + Singularity execution.
   - queue routing: `gpu` if accelerator requested, `bigmem` if memory > 100 GB, else `cpu`
 - Container runtime:
   - Singularity enabled with auto-mounts
-  - image: `docker://zinno/ironthrone:0.2.0`
+  - image: `docker://zinno/ironthrone:<tag>`
   - cache dir: `${HOME}/.singularity/singularity_images_nextflow`
   - bind options currently mount `${projectDir}/..` (with `--nv` when GPU is requested)
 - Retry/cache behavior:
@@ -150,10 +175,16 @@ output/
   ironthrone/
     *.parsed.tsv
     *.collapsed.tsv
+    *.r1_umi_counts.tsv
   genotypes/
     *.genotype.umi_calls.tsv
     *.genotype.cell_calls.tsv
     *.genotype.summary.tsv
+  qc/
+    *.qc.ironqc.png
+    *.qc.ironqc.tsv
+    *.qc.ironqc.summary.tsv
+    *.qc.ironqc.html
   multiqc/
     <sample>.multiqc.html
 ```
@@ -205,6 +236,5 @@ This calls `rust/target/release/ironthrone run ...` directly and is useful for q
 ## Current Limitations and WIP Notes
 
 1. `workflows/ironthrone.nf` contains a placeholder in `.mix(...)` (`...any others to be added...`), which is an active WIP area for MultiQC input aggregation.
-2. `params.barcode_hamming_distance` is defined but not used by current Nextflow modules.
-3. Genotyper thresholds/options are currently hardcoded to `genotype.py` defaults in the module invocation; they are not exposed as pipeline params yet.
-4. MultiQC input collection is currently wired only from `FastP.out.json`; additional pipeline artifacts are not yet added to the file list.
+2. Genotyper thresholds/options are currently hardcoded to `genotype.py` defaults in the module invocation; they are not exposed as pipeline params yet.
+3. MultiQC input collection is currently wired only from `FastP.out.json`; additional pipeline artifacts are not yet added to the file list.
