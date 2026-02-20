@@ -226,20 +226,18 @@ fn run_parse_stage(
     let parse_result = parse_fastqs(parse_inputs)?;
     write_counts_tsv(parsed_out, &parse_result.tuple_counts)?;
     let mut wrote_r1_umi_counts = false;
-    if let Some(path) = r1_umi_counts_out {
-        if let Some(counts) = parse_result.r1_umi_counts.as_ref() {
+    if let Some(path) = r1_umi_counts_out
+        && let Some(counts) = parse_result.r1_umi_counts.as_ref() {
             let (collapsed_counts, _) = collapse_r1_umi_counts(counts, umi_max_distance);
             write_r1_umi_counts_tsv(path, &collapsed_counts)?;
             wrote_r1_umi_counts = true;
         }
-    }
     report_parse_summary(&parse_result.stats, report_unmatched);
     eprintln!("[output] {}", parsed_out);
-    if wrote_r1_umi_counts {
-        if let Some(path) = r1_umi_counts_out {
+    if wrote_r1_umi_counts
+        && let Some(path) = r1_umi_counts_out {
             eprintln!("[output] {}", path);
         }
-    }
     Ok(parse_result)
 }
 
