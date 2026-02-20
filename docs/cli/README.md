@@ -4,7 +4,6 @@
 
 - Binary crate: `rust/`
 - Command: `ironthrone`
-- Version in repo: `0.2.0`
 
 ## Install and Build
 
@@ -49,7 +48,7 @@ Parser assumptions:
 - `R1` layout: `[barcode][UMI]`
 - `R2` layout: `[primer][constant region][target]`
 - Barcode length is inferred from whitelist entry length.
-- Primer must match the beginning of `R2` exactly (after ASCII uppercasing).
+- Primer matching at beginning of `R2` allows up to `--primer-max-distance` mismatches (default `0`, exact).
 - Constant region is skipped by length only (`--constant`); sequence is not validated.
 - Sequences are uppercased before matching/counting.
 
@@ -67,7 +66,10 @@ ironthrone run \
   --r2 test/test.R2.fastq.gz \
   --whitelist barcodes/example-subset-10Xv3-barcodes.txt \
   --primer CGCCCCATCTTCATCATCACTGAGTACA \
+  --primer-max-distance 0 \
   --constant 11 \
+  --barcode-max-distance 1 \
+  --emit-r1-umi-counts \
   --umi-max-distance 1 \
   --report-unmatched \
   --report-collapse
@@ -79,10 +81,12 @@ Arguments:
 - `--r2 <PATH>`: required, `R2` FASTQ (plain or `.gz`)
 - `--whitelist <PATH>`: required, barcode whitelist text (or `.gz`)
 - `--primer <SEQ>`: required, expected prefix of `R2`
+- `--primer-max-distance <N>`: default `0`
 - `--constant <N>`: required, number of bases after primer before target
 - `--umi-len <N>`: default `12`
 - `--target-len <N>`: default `3`
-- `--barcode-mismatches <N>`: default `1`
+- `--barcode-max-distance <N>`: default `1`
+- `--emit-r1-umi-counts`: optionally write `<prefix>.r1_umi_counts.tsv` (barcode/UMI read counts from `R1`, then UMI-collapsed with `--umi-max-distance`)
 - `--umi-max-distance <N>`: default `1`
 - `-o, --output-prefix <PREFIX>`: default derived from `--r1`
 - `--report-unmatched`: print per-drop parse categories to stderr
@@ -92,6 +96,7 @@ Outputs:
 
 - `<prefix>.parsed.tsv`
 - `<prefix>.collapsed.tsv`
+- `<prefix>.r1_umi_counts.tsv` (only when `--emit-r1-umi-counts` is set)
 
 ### `parse`
 
@@ -103,19 +108,24 @@ ironthrone parse \
   --r2 test/test.R2.fastq.gz \
   --whitelist barcodes/example-subset-10Xv3-barcodes.txt \
   --primer CGCCCCATCTTCATCATCACTGAGTACA \
+  --primer-max-distance 0 \
   --constant 11 \
+  --barcode-max-distance 1 \
+  --emit-r1-umi-counts \
   --report-unmatched
 ```
 
 Arguments:
 
-- Same parse-related args as `run` (`--r1`, `--r2`, `--whitelist`, `--primer`, `--constant`, `--umi-len`, `--target-len`, `--barcode-mismatches`)
+- Same parse-related args as `run` (`--r1`, `--r2`, `--whitelist`, `--primer`, `--primer-max-distance`, `--constant`, `--umi-len`, `--target-len`, `--barcode-max-distance`, `--emit-r1-umi-counts`)
+- `--umi-max-distance <N>`: default `1`, used to UMI-collapse emitted `r1_umi_counts` when `--emit-r1-umi-counts` is set
 - `-o, --output-prefix <PREFIX>`: default derived from `--r1`
 - `--report-unmatched`: print per-drop parse categories
 
 Output:
 
 - `<prefix>.parsed.tsv`
+- `<prefix>.r1_umi_counts.tsv` (only when `--emit-r1-umi-counts` is set)
 
 ### `collapse`
 
@@ -179,6 +189,27 @@ Notes:
 - `collapse --input` accepts this same schema with or without header.
 - Duplicate rows in input TSV are summed during read-in.
 
+### Optional R1 barcode/UMI count TSV schema (`--emit-r1-umi-counts`)
+
+When enabled on `parse` or `run`, the CLI also writes:
+
+- `<prefix>.r1_umi_counts.tsv`
+
+Columns:
+
+| column | type | meaning |
+|---|---|---|
+| `barcode` | string | corrected barcode from `R1` |
+| `umi` | string | UMI from `R1` |
+| `count` | uint64 | number of read pairs with this collapsed `(barcode, umi)` key from `R1` |
+
+Notes:
+
+- Raw count is incremented after successful `R1` parse + whitelist correction.
+- Raw count is incremented even if `R2` later fails (for example primer mismatch or short read).
+- Final emitted table is UMI-collapsed with the same `--umi-max-distance` logic used by collapse.
+- Rows are sorted by `barcode`, then `umi`.
+
 ## Barcode Correction Behavior (`parse` / `run`)
 
 For each read pair:
@@ -186,15 +217,17 @@ For each read pair:
 1. Parse `R1` into raw barcode + UMI.
 2. Barcode matching:
    - Exact whitelist hit is accepted immediately.
-   - Otherwise search edit distance `1..=--barcode-mismatches`.
+   - Otherwise search edit distance `1..=--barcode-max-distance`.
    - If exactly one whitelist barcode is found at the first distance that yields matches, use it.
    - If multiple barcodes are found at that distance, drop read as `barcode_ambiguous`.
    - If no match within max edits, drop read as `barcode_no_match`.
 3. Parse `R2`:
    - Require minimum length `len(primer) + constant + target_len`.
-   - Require exact primer prefix.
+   - Require primer Hamming distance `<= --primer-max-distance` at the prefix.
    - Extract `target` as the next `target_len` bases after primer + constant.
-4. Increment count for tuple `(barcode, umi, target)`.
+4. If `--emit-r1-umi-counts` is set, increment raw count for `(barcode, umi)` before `R2` checks.
+5. Increment count for tuple `(barcode, umi, target)` after `R2` passes.
+6. If `--emit-r1-umi-counts` is set, UMI-collapse the `R1` barcode/UMI table using `--umi-max-distance` before writing.
 
 Drop categories:
 
@@ -276,7 +309,9 @@ ironthrone run \
   --r2 test/test.R2.fastq.gz \
   --whitelist barcodes/example-subset-10Xv3-barcodes.txt \
   --primer CGCCCCATCTTCATCATCACTGAGTACA \
+  --primer-max-distance 0 \
   --constant 11 \
+  --barcode-max-distance 1 \
   --umi-max-distance 1 \
   --report-unmatched \
   --report-collapse \
@@ -303,8 +338,8 @@ The bundled test dataset in this repo currently yields parse/collapse logs in th
 - `Error: [whitelist:...] file contained no barcodes`: whitelist was empty/blank.
 - `Error: [whitelist:...] entries must have uniform length`: mixed barcode lengths are not allowed.
 - `Error: R1 and R2 have different number of records`: paired FASTQs are out of sync/truncated.
-- High `primer_mismatch`: primer sequence likely wrong for this assay/library orientation.
-- High `barcode_no_match`: whitelist mismatch or `--barcode-mismatches` too strict.
+- High `primer_mismatch`: primer sequence likely wrong for this assay/library orientation or `--primer-max-distance` is too strict.
+- High `barcode_no_match`: whitelist mismatch or `--barcode-max-distance` too strict.
 - Non-zero `barcode_ambiguous`: a read barcode maps equally well to multiple whitelist entries at the same edit distance.
 - A gzipped input was treated as plain text: ensure filename ends with lowercase `.gz`.
 - `collapse` parse errors like `expected 4 tab-separated columns` or `invalid count`: input is not valid `barcode,umi,target,count` TSV.

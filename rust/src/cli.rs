@@ -1,9 +1,15 @@
 use clap::{Args, Parser, Subcommand};
 
 use crate::collapse::collapse_counts;
-use crate::io::{derive_output_prefix, read_counts_tsv, stage_output_path, write_counts_tsv};
+use crate::io::{
+    derive_output_prefix, read_counts_tsv, stage_output_path, write_counts_tsv,
+    write_r1_umi_counts_tsv,
+};
 use crate::parse::parse_fastqs;
-use crate::types::{CollapseStats, ParseInputs, ParseResult, ParseStats, ToolResult};
+use crate::types::{
+    CollapseStats, CountKey, CountTable, ParseInputs, ParseResult, ParseStats, R1UmiCountTable,
+    R1UmiKey, ToolResult,
+};
 
 #[derive(Args, Debug, Clone)]
 struct ParseInputArgs {
@@ -29,6 +35,13 @@ struct ParseInputArgs {
 
     #[arg(
         long,
+        default_value_t = 0,
+        help = "max primer Hamming distance allowed at start of R2"
+    )]
+    primer_max_distance: usize,
+
+    #[arg(
+        long,
         required = true,
         help = "length of constant region after primer in R2"
     )]
@@ -41,11 +54,17 @@ struct ParseInputArgs {
     target_len: usize,
 
     #[arg(
-        long,
+        long = "barcode-max-distance",
         default_value_t = 1,
-        help = "max barcode Hamming edits for whitelist correction"
+        help = "max barcode Hamming distance for whitelist correction"
     )]
-    barcode_mismatches: usize,
+    barcode_max_distance: usize,
+
+    #[arg(
+        long,
+        help = "emit <prefix>.r1_umi_counts.tsv with barcode/UMI read counts from R1 before R2 filtering; counts are UMI-collapsed with --umi-max-distance"
+    )]
+    emit_r1_umi_counts: bool,
 }
 
 impl From<ParseInputArgs> for ParseInputs {
@@ -55,10 +74,12 @@ impl From<ParseInputArgs> for ParseInputs {
             r2: value.r2,
             whitelist: value.whitelist,
             primer: value.primer,
+            primer_max_distance: value.primer_max_distance,
             constant: value.constant,
             umi_len: value.umi_len,
             target_len: value.target_len,
-            barcode_mismatches: value.barcode_mismatches,
+            barcode_max_distance: value.barcode_max_distance,
+            emit_r1_umi_counts: value.emit_r1_umi_counts,
         }
     }
 }
@@ -77,6 +98,13 @@ struct ParseCommand {
 
     #[arg(long, help = "print unmatched read categories to stderr")]
     report_unmatched: bool,
+
+    #[arg(
+        long,
+        default_value_t = 1,
+        help = "max UMI Hamming distance for collapsing emitted R1 barcode/UMI counts"
+    )]
+    umi_max_distance: usize,
 }
 
 #[derive(Args, Debug)]
@@ -191,13 +219,56 @@ fn report_collapse_summary(stats: &CollapseStats, max_distance: usize, report_de
 fn run_parse_stage(
     parse_inputs: &ParseInputs,
     parsed_out: &str,
+    r1_umi_counts_out: Option<&str>,
+    umi_max_distance: usize,
     report_unmatched: bool,
 ) -> ToolResult<ParseResult> {
     let parse_result = parse_fastqs(parse_inputs)?;
     write_counts_tsv(parsed_out, &parse_result.tuple_counts)?;
+    let mut wrote_r1_umi_counts = false;
+    if let Some(path) = r1_umi_counts_out {
+        if let Some(counts) = parse_result.r1_umi_counts.as_ref() {
+            let (collapsed_counts, _) = collapse_r1_umi_counts(counts, umi_max_distance);
+            write_r1_umi_counts_tsv(path, &collapsed_counts)?;
+            wrote_r1_umi_counts = true;
+        }
+    }
     report_parse_summary(&parse_result.stats, report_unmatched);
     eprintln!("[output] {}", parsed_out);
+    if wrote_r1_umi_counts {
+        if let Some(path) = r1_umi_counts_out {
+            eprintln!("[output] {}", path);
+        }
+    }
     Ok(parse_result)
+}
+
+fn collapse_r1_umi_counts(
+    raw_counts: &R1UmiCountTable,
+    umi_max_distance: usize,
+) -> (R1UmiCountTable, CollapseStats) {
+    let mut as_count_table: CountTable = CountTable::with_capacity(raw_counts.len());
+    for (key, count) in raw_counts {
+        let count_key = CountKey {
+            barcode: key.barcode.clone(),
+            umi: key.umi.clone(),
+            target: b"R1".to_vec(),
+        };
+        *as_count_table.entry(count_key).or_insert(0) += *count;
+    }
+
+    let (collapsed_count_table, collapse_stats) = collapse_counts(as_count_table, umi_max_distance);
+
+    let mut collapsed_r1_counts: R1UmiCountTable = R1UmiCountTable::with_capacity(raw_counts.len());
+    for (key, count) in collapsed_count_table {
+        let r1_key = R1UmiKey {
+            barcode: key.barcode,
+            umi: key.umi,
+        };
+        *collapsed_r1_counts.entry(r1_key).or_insert(0) += count;
+    }
+
+    (collapsed_r1_counts, collapse_stats)
 }
 
 fn run_collapse_stage(
@@ -221,8 +292,18 @@ pub fn run() -> ToolResult<()> {
                 .output_prefix
                 .unwrap_or_else(|| derive_output_prefix(&cmd.input.r1));
             let parsed_out = stage_output_path(&prefix, "parsed");
+            let r1_umi_counts_out = cmd
+                .input
+                .emit_r1_umi_counts
+                .then(|| format!("{prefix}.r1_umi_counts.tsv"));
             let parse_inputs: ParseInputs = cmd.input.into();
-            let _ = run_parse_stage(&parse_inputs, &parsed_out, cmd.report_unmatched)?;
+            let _ = run_parse_stage(
+                &parse_inputs,
+                &parsed_out,
+                r1_umi_counts_out.as_deref(),
+                cmd.umi_max_distance,
+                cmd.report_unmatched,
+            )?;
             Ok(())
         }
         Commands::Collapse(cmd) => {
@@ -244,8 +325,18 @@ pub fn run() -> ToolResult<()> {
                 .unwrap_or_else(|| derive_output_prefix(&cmd.input.r1));
             let parsed_out = stage_output_path(&prefix, "parsed");
             let collapsed_out = stage_output_path(&prefix, "collapsed");
+            let r1_umi_counts_out = cmd
+                .input
+                .emit_r1_umi_counts
+                .then(|| format!("{prefix}.r1_umi_counts.tsv"));
             let parse_inputs: ParseInputs = cmd.input.into();
-            let parse_result = run_parse_stage(&parse_inputs, &parsed_out, cmd.report_unmatched)?;
+            let parse_result = run_parse_stage(
+                &parse_inputs,
+                &parsed_out,
+                r1_umi_counts_out.as_deref(),
+                cmd.umi_max_distance,
+                cmd.report_unmatched,
+            )?;
             run_collapse_stage(
                 parse_result.tuple_counts,
                 &collapsed_out,

@@ -4,7 +4,7 @@ use std::fs::File;
 use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::path::Path;
 
-use crate::types::{CountKey, CountTable, IO_BUF_CAP, ToolResult};
+use crate::types::{CountKey, CountTable, IO_BUF_CAP, R1UmiCountTable, ToolResult};
 
 pub fn open_read(path: &str) -> ToolResult<Box<dyn BufRead>> {
     let file =
@@ -99,6 +99,28 @@ pub fn write_counts_tsv(path: &str, counts: &CountTable) -> ToolResult<()> {
             String::from_utf8_lossy(&key.barcode),
             String::from_utf8_lossy(&key.umi),
             String::from_utf8_lossy(&key.target),
+            count
+        )
+        .map_err(|err| format!("output write error for '{}': {}", path, err))?;
+    }
+    out.flush()
+        .map_err(|err| format!("output flush error for '{}': {}", path, err))?;
+    Ok(())
+}
+
+pub fn write_r1_umi_counts_tsv(path: &str, counts: &R1UmiCountTable) -> ToolResult<()> {
+    let mut out = open_write(path)?;
+    let mut rows: Vec<_> = counts.iter().collect();
+    rows.sort_by(|a, b| a.0.barcode.cmp(&b.0.barcode).then(a.0.umi.cmp(&b.0.umi)));
+
+    writeln!(out, "barcode\tumi\tcount")
+        .map_err(|err| format!("output write error for '{}': {}", path, err))?;
+    for (key, count) in rows {
+        writeln!(
+            out,
+            "{}\t{}\t{}",
+            String::from_utf8_lossy(&key.barcode),
+            String::from_utf8_lossy(&key.umi),
             count
         )
         .map_err(|err| format!("output write error for '{}': {}", path, err))?;
