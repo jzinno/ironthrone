@@ -3,7 +3,8 @@ use std::io::{self, BufRead};
 
 use crate::io::{load_whitelist, open_read, trim_newline, uppercase_ascii_in_place};
 use crate::types::{
-    CountKey, CountTable, DropReason, ParseInputs, ParseResult, ParseStats, ToolResult,
+    CountKey, CountTable, DropReason, ParseInputs, ParseResult, ParseStats, R1UmiCountTable,
+    R1UmiKey, ToolResult,
 };
 
 struct MatchContext {
@@ -184,9 +185,26 @@ fn parse_r1(
     }
 }
 
+fn hamming_within(a: &[u8], b: &[u8], max_distance: usize) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut edits = 0usize;
+    for (lhs, rhs) in a.iter().zip(b.iter()) {
+        if lhs != rhs {
+            edits += 1;
+            if edits > max_distance {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 fn parse_r2(
     seq: &[u8],
     primer: &[u8],
+    primer_max_distance: usize,
     constant_len: usize,
     target_len: usize,
 ) -> Result<Vec<u8>, DropReason> {
@@ -195,7 +213,7 @@ fn parse_r2(
         return Err(DropReason::R2TooShort);
     }
 
-    if &seq[..primer.len()] != primer {
+    if !hamming_within(&seq[..primer.len()], primer, primer_max_distance) {
         return Err(DropReason::PrimerMismatch);
     }
 
@@ -212,6 +230,11 @@ pub fn parse_fastqs(inputs: &ParseInputs) -> ToolResult<ParseResult> {
     let mut r2_reader = open_read(&inputs.r2)?;
 
     let mut tuple_counts: CountTable = HashMap::with_capacity(2048);
+    let mut r1_umi_counts: Option<R1UmiCountTable> = if inputs.emit_r1_umi_counts {
+        Some(HashMap::with_capacity(2048))
+    } else {
+        None
+    };
     let mut drop_counts: HashMap<DropReason, u64> = HashMap::new();
 
     let mut n_in: u64 = 0;
@@ -244,7 +267,7 @@ pub fn parse_fastqs(inputs: &ParseInputs) -> ToolResult<ParseResult> {
             barcode_len,
             inputs.umi_len,
             &whitelist,
-            inputs.barcode_mismatches,
+            inputs.barcode_max_distance,
             &mut match_ctx,
         ) {
             Ok(parsed) => parsed,
@@ -255,7 +278,21 @@ pub fn parse_fastqs(inputs: &ParseInputs) -> ToolResult<ParseResult> {
             }
         };
 
-        let target = match parse_r2(&r2_record.seq, &primer, inputs.constant, inputs.target_len) {
+        if let Some(counts) = &mut r1_umi_counts {
+            let key = R1UmiKey {
+                barcode: barcode.clone(),
+                umi: umi.clone(),
+            };
+            *counts.entry(key).or_insert(0) += 1;
+        }
+
+        let target = match parse_r2(
+            &r2_record.seq,
+            &primer,
+            inputs.primer_max_distance,
+            inputs.constant,
+            inputs.target_len,
+        ) {
             Ok(target) => target,
             Err(reason) => {
                 dropped_count += 1;
@@ -275,6 +312,7 @@ pub fn parse_fastqs(inputs: &ParseInputs) -> ToolResult<ParseResult> {
 
     Ok(ParseResult {
         tuple_counts,
+        r1_umi_counts,
         stats: ParseStats {
             n_in,
             matched_count,
@@ -287,6 +325,9 @@ pub fn parse_fastqs(inputs: &ParseInputs) -> ToolResult<ParseResult> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
+    use std::path::PathBuf;
+    use std::time::{SystemTime, UNIX_EPOCH};
 
     fn set(items: &[&[u8]]) -> HashSet<Vec<u8>> {
         items.iter().map(|item| item.to_vec()).collect()
@@ -330,13 +371,98 @@ mod tests {
     #[test]
     fn parse_r2_extracts_target() {
         let target =
-            parse_r2(b"PRIMERCONSTGTA", b"PRIMER", 5, 3).expect("R2 should parse successfully");
+            parse_r2(b"PRIMERCONSTGTA", b"PRIMER", 0, 5, 3).expect("R2 should parse successfully");
         assert_eq!(target, b"GTA".to_vec());
     }
 
     #[test]
     fn parse_r2_detects_primer_mismatch() {
-        let err = parse_r2(b"XRIMERCONSTGTA", b"PRIMER", 5, 3).expect_err("expected mismatch");
+        let err = parse_r2(b"XRIMERCONSTGTA", b"PRIMER", 0, 5, 3).expect_err("expected mismatch");
         assert_eq!(err, DropReason::PrimerMismatch);
+    }
+
+    #[test]
+    fn parse_r2_allows_primer_mismatch_within_distance() {
+        let target = parse_r2(b"XRIMERCONSTGTA", b"PRIMER", 1, 5, 3)
+            .expect("R2 should parse with one primer mismatch allowed");
+        assert_eq!(target, b"GTA".to_vec());
+    }
+
+    fn write_text(path: &PathBuf, body: &str) {
+        fs::write(path, body).expect("failed to write test file");
+    }
+
+    #[test]
+    fn parse_fastqs_emits_r1_umi_counts_before_r2_filtering() {
+        let mut dir = std::env::temp_dir();
+        let ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock before unix epoch")
+            .as_nanos();
+        dir.push(format!(
+            "ironthrone-parse-test-{}-{}",
+            std::process::id(),
+            ts
+        ));
+        fs::create_dir_all(&dir).expect("failed to create temp dir");
+
+        let whitelist_path = dir.join("whitelist.txt");
+        let r1_path = dir.join("reads.R1.fastq");
+        let r2_path = dir.join("reads.R2.fastq");
+
+        write_text(&whitelist_path, "ACGT\n");
+        write_text(
+            &r1_path,
+            "@r1/1\nACGTTGCA\n+\nFFFFFFFF\n@r2/1\nACGTTGCA\n+\nFFFFFFFF\n",
+        );
+        write_text(
+            &r2_path,
+            "@r1/2\nPRIMERCONSTAAA\n+\nFFFFFFFFFFFFFF\n@r2/2\nXRIMERCONSTAAA\n+\nFFFFFFFFFFFFFF\n",
+        );
+
+        let inputs = ParseInputs {
+            r1: r1_path.to_string_lossy().into_owned(),
+            r2: r2_path.to_string_lossy().into_owned(),
+            whitelist: whitelist_path.to_string_lossy().into_owned(),
+            primer: "PRIMER".to_string(),
+            primer_max_distance: 0,
+            constant: 5,
+            umi_len: 4,
+            target_len: 3,
+            barcode_max_distance: 0,
+            emit_r1_umi_counts: true,
+        };
+
+        let result = parse_fastqs(&inputs).expect("parse should succeed");
+        assert_eq!(result.stats.n_in, 2);
+        assert_eq!(result.stats.matched_count, 1);
+        assert_eq!(result.stats.dropped_count, 1);
+        assert_eq!(
+            result
+                .stats
+                .drop_counts
+                .get(&DropReason::PrimerMismatch)
+                .copied(),
+            Some(1)
+        );
+
+        let tuple_key = CountKey {
+            barcode: b"ACGT".to_vec(),
+            umi: b"TGCA".to_vec(),
+            target: b"AAA".to_vec(),
+        };
+        assert_eq!(result.tuple_counts.get(&tuple_key).copied(), Some(1));
+
+        let r1_key = R1UmiKey {
+            barcode: b"ACGT".to_vec(),
+            umi: b"TGCA".to_vec(),
+        };
+        let r1_counts = result
+            .r1_umi_counts
+            .as_ref()
+            .expect("r1 umi counts should be present");
+        assert_eq!(r1_counts.get(&r1_key).copied(), Some(2));
+
+        fs::remove_dir_all(&dir).expect("failed to clean temp dir");
     }
 }

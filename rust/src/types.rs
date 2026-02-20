@@ -31,7 +31,14 @@ pub struct CountKey {
     pub target: Vec<u8>,
 }
 
+#[derive(Debug, Clone, Eq, PartialEq, Hash)]
+pub struct R1UmiKey {
+    pub barcode: Vec<u8>,
+    pub umi: Vec<u8>,
+}
+
 pub type CountTable = HashMap<CountKey, u64>;
+pub type R1UmiCountTable = HashMap<R1UmiKey, u64>;
 pub type TargetCounts = HashMap<Vec<u8>, u64>;
 pub type UmiCounts = HashMap<Vec<u8>, TargetCounts>;
 pub type BarcodeCounts = HashMap<Vec<u8>, UmiCounts>;
@@ -42,10 +49,12 @@ pub struct ParseInputs {
     pub r2: String,
     pub whitelist: String,
     pub primer: String,
+    pub primer_max_distance: usize,
     pub constant: usize,
     pub umi_len: usize,
     pub target_len: usize,
-    pub barcode_mismatches: usize,
+    pub barcode_max_distance: usize,
+    pub emit_r1_umi_counts: bool,
 }
 
 #[derive(Debug)]
@@ -59,6 +68,7 @@ pub struct ParseStats {
 #[derive(Debug)]
 pub struct ParseResult {
     pub tuple_counts: CountTable,
+    pub r1_umi_counts: Option<R1UmiCountTable>,
     pub stats: ParseStats,
 }
 
