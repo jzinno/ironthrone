@@ -234,9 +234,9 @@ fn run_parse_stage(
         wrote_r1_umi_counts = true;
     }
     report_parse_summary(&parse_result.stats, report_unmatched);
-    eprintln!("[output] {}", parsed_out);
+    eprintln!("[output] {parsed_out}");
     if wrote_r1_umi_counts && let Some(path) = r1_umi_counts_out {
-        eprintln!("[output] {}", path);
+        eprintln!("[output] {path}");
     }
     Ok(parse_result)
 }
@@ -278,7 +278,7 @@ fn run_collapse_stage(
     let (collapsed_counts, collapse_stats) = collapse_counts(raw_counts, umi_max_distance);
     write_counts_tsv(collapsed_out, &collapsed_counts)?;
     report_collapse_summary(&collapse_stats, umi_max_distance, report_collapse);
-    eprintln!("[output] {}", collapsed_out);
+    eprintln!("[output] {collapsed_out}");
     Ok(())
 }
 

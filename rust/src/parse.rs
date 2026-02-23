@@ -247,9 +247,9 @@ pub fn parse_fastqs(inputs: &ParseInputs) -> ToolResult<ParseResult> {
 
     loop {
         let has_r1 = read_fastq_record(&mut *r1_reader, &mut r1_record)
-            .map_err(|err| format!("R1 read error: {}", err))?;
+            .map_err(|err| format!("R1 read error: {err}"))?;
         let has_r2 = read_fastq_record(&mut *r2_reader, &mut r2_record)
-            .map_err(|err| format!("R2 read error: {}", err))?;
+            .map_err(|err| format!("R2 read error: {err}"))?;
 
         if has_r1 != has_r2 {
             return Err(format!(
