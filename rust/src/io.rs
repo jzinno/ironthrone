@@ -8,7 +8,7 @@ use crate::types::{CountKey, CountTable, IO_BUF_CAP, R1UmiCountTable, ToolResult
 
 pub fn open_read(path: &str) -> ToolResult<Box<dyn BufRead>> {
     let file =
-        File::open(path).map_err(|err| format!("Failed to open file '{}': {}", path, err))?;
+        File::open(path).map_err(|err| format!("Failed to open file '{path}': {err}"))?;
     if path.ends_with(".gz") {
         Ok(Box::new(BufReader::with_capacity(
             IO_BUF_CAP,
@@ -21,7 +21,7 @@ pub fn open_read(path: &str) -> ToolResult<Box<dyn BufRead>> {
 
 pub fn open_write(path: &str) -> ToolResult<Box<dyn Write>> {
     let file = File::create(path)
-        .map_err(|err| format!("Failed to create output file '{}': {}", path, err))?;
+        .map_err(|err| format!("Failed to create output file '{path}': {err}"))?;
     Ok(Box::new(BufWriter::with_capacity(IO_BUF_CAP, file)))
 }
 
@@ -46,8 +46,8 @@ pub fn load_whitelist(path: &str) -> ToolResult<(HashSet<Vec<u8>>, usize)> {
     let mut set = HashSet::new();
     let mut lengths = HashSet::new();
 
-    for line in reader.lines() {
-        let line = line.map_err(|err| format!("Read error in '{}': {}", path, err))?;
+    for (line_no, line) in reader.lines().enumerate() {
+        let line = line.map_err(|err| format!("Read error in '{path}': {err}"))?;
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
@@ -55,22 +55,32 @@ pub fn load_whitelist(path: &str) -> ToolResult<(HashSet<Vec<u8>>, usize)> {
         let mut entry = trimmed
             .split_whitespace()
             .next()
-            .ok_or_else(|| format!("Invalid whitelist line in '{}': '{}'", path, line))?
+            .ok_or_else(|| format!("Invalid whitelist line in '{path}': '{line}'"))?
             .as_bytes()
             .to_vec();
+        if entry.ends_with(b"-1") {
+            entry.truncate(entry.len().saturating_sub(2));
+        }
+        if entry.is_empty() {
+            return Err(format!(
+                "[whitelist:{}] invalid barcode at line {}: '{}'",
+                path,
+                line_no + 1,
+                line
+            ));
+        }
         uppercase_ascii_in_place(&mut entry);
         lengths.insert(entry.len());
         set.insert(entry);
     }
 
     if set.is_empty() {
-        return Err(format!("[whitelist:{}] file contained no barcodes", path));
+        return Err(format!("[whitelist:{path}] file contained no barcodes"));
     }
 
     if lengths.len() != 1 {
         return Err(format!(
-            "[whitelist:{}] entries must have uniform length; got {:?}",
-            path, lengths
+            "[whitelist:{path}] entries must have uniform length; got {lengths:?}"
         ));
     }
 
@@ -91,7 +101,7 @@ pub fn write_counts_tsv(path: &str, counts: &CountTable) -> ToolResult<()> {
     });
 
     writeln!(out, "barcode\tumi\ttarget\tcount")
-        .map_err(|err| format!("output write error for '{}': {}", path, err))?;
+        .map_err(|err| format!("output write error for '{path}': {err}"))?;
     for (key, count) in rows {
         writeln!(
             out,
@@ -101,10 +111,10 @@ pub fn write_counts_tsv(path: &str, counts: &CountTable) -> ToolResult<()> {
             String::from_utf8_lossy(&key.target),
             count
         )
-        .map_err(|err| format!("output write error for '{}': {}", path, err))?;
+        .map_err(|err| format!("output write error for '{path}': {err}"))?;
     }
     out.flush()
-        .map_err(|err| format!("output flush error for '{}': {}", path, err))?;
+        .map_err(|err| format!("output flush error for '{path}': {err}"))?;
     Ok(())
 }
 
@@ -114,7 +124,7 @@ pub fn write_r1_umi_counts_tsv(path: &str, counts: &R1UmiCountTable) -> ToolResu
     rows.sort_by(|a, b| a.0.barcode.cmp(&b.0.barcode).then(a.0.umi.cmp(&b.0.umi)));
 
     writeln!(out, "barcode\tumi\tcount")
-        .map_err(|err| format!("output write error for '{}': {}", path, err))?;
+        .map_err(|err| format!("output write error for '{path}': {err}"))?;
     for (key, count) in rows {
         writeln!(
             out,
@@ -123,10 +133,10 @@ pub fn write_r1_umi_counts_tsv(path: &str, counts: &R1UmiCountTable) -> ToolResu
             String::from_utf8_lossy(&key.umi),
             count
         )
-        .map_err(|err| format!("output write error for '{}': {}", path, err))?;
+        .map_err(|err| format!("output write error for '{path}': {err}"))?;
     }
     out.flush()
-        .map_err(|err| format!("output flush error for '{}': {}", path, err))?;
+        .map_err(|err| format!("output flush error for '{path}': {err}"))?;
     Ok(())
 }
 
@@ -257,6 +267,24 @@ pub fn read_counts_tsv(path: &str) -> ToolResult<CountTable> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
+    use std::path::PathBuf;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn unique_temp_path(file_name: &str) -> PathBuf {
+        let mut path = std::env::temp_dir();
+        let ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock before unix epoch")
+            .as_nanos();
+        path.push(format!(
+            "ironthrone-io-test-{}-{}-{}",
+            std::process::id(),
+            ts,
+            file_name
+        ));
+        path
+    }
 
     #[test]
     fn derive_output_prefix_from_fastq_path() {
@@ -268,5 +296,19 @@ mod tests {
     fn derive_output_prefix_from_stage_file() {
         let prefix = derive_output_prefix("/tmp/sample.parsed.tsv");
         assert_eq!(prefix, "sample");
+    }
+
+    #[test]
+    fn load_whitelist_strips_dash_one_suffix() {
+        let path = unique_temp_path("whitelist.txt");
+        fs::write(&path, "acgt-1\nTGCA\n").expect("failed to write whitelist fixture");
+
+        let (whitelist, barcode_len) = load_whitelist(&path.to_string_lossy())
+            .expect("whitelist should parse after stripping suffix");
+        assert_eq!(barcode_len, 4);
+        assert!(whitelist.contains(b"ACGT".as_slice()));
+        assert!(whitelist.contains(b"TGCA".as_slice()));
+
+        fs::remove_file(&path).expect("failed to remove whitelist fixture");
     }
 }
