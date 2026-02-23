@@ -59,7 +59,7 @@ flowchart TD
 
 - Input: trimmed FASTQ pair from `FastP`
 - Runs:
-  - `ironthrone run --r1 ... --r2 ... --whitelist ... --primer ... --primer-max-distance ... --constant ... --barcode-max-distance ... --umi-max-distance ... --report-unmatched --report-collapse`
+  - `ironthrone run --r1 ... --r2 ... --whitelist ... --primer ... --primer-distance-mode ... --primer-max-distance ... --constant ... --barcode-max-distance ... --umi-max-distance ... --report-unmatched --report-collapse`
 - Published to: `${params.out}/ironthrone` (symlink mode)
 - Outputs:
   - `<prefix>.parsed.tsv` (emitted as `parsed`)
@@ -111,6 +111,7 @@ Current `params` block:
 | `input_r2` | `${projectDir}/../test/test.R2.fastq.gz` | `FastP` | Paired-end R2 input |
 | `barcodes` | `${projectDir}/../barcodes/example-subset-10Xv3-barcodes.txt` | `IronThrone` | Whitelist passed as `--whitelist` |
 | `primer` | `CGCCCCATCTTCATCATCACTGAGTACA` | `IronThrone` | Passed as `--primer` |
+| `primer_distance_mode` | `hamming` | `IronThrone` | Passed as `--primer-distance-mode` (`hamming` or `levenshtein`) |
 | `primer_max_distance` | `0` | `IronThrone` | Passed as `--primer-max-distance` |
 | `constant_len` | `11` | `IronThrone` | Passed as `--constant` |
 | `barcode_max_distance` | `1` | `IronThrone` | Passed as `--barcode-max-distance` |

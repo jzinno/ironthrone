@@ -14,6 +14,7 @@ process IronThrone {
         --r2 ${r2} \
         --whitelist ${params.barcodes} \
         --primer ${params.primer} \
+        --primer-distance-mode ${params.primer_distance_mode} \
         --primer-max-distance ${params.primer_max_distance} \
         --constant ${params.constant_len} \
         --barcode-max-distance ${params.barcode_max_distance} \

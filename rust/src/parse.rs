@@ -1,10 +1,12 @@
 use std::collections::{HashMap, HashSet};
 use std::io::{self, BufRead};
+use triple_accel::hamming::hamming;
+use triple_accel::levenshtein::levenshtein_simd_k;
 
 use crate::io::{load_whitelist, open_read, trim_newline, uppercase_ascii_in_place};
 use crate::types::{
-    CountKey, CountTable, DropReason, ParseInputs, ParseResult, ParseStats, R1UmiCountTable,
-    R1UmiKey, ToolResult,
+    CountKey, CountTable, DropReason, ParseInputs, ParseResult, ParseStats, PrimerDistanceMode,
+    R1UmiCountTable, R1UmiKey, ToolResult,
 };
 
 struct MatchContext {
@@ -185,40 +187,119 @@ fn parse_r1(
     }
 }
 
-fn hamming_within(a: &[u8], b: &[u8], max_distance: usize) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut edits = 0usize;
-    for (lhs, rhs) in a.iter().zip(b.iter()) {
-        if lhs != rhs {
-            edits += 1;
-            if edits > max_distance {
+fn primer_distance_within(
+    a: &[u8],
+    b: &[u8],
+    metric: PrimerDistanceMode,
+    max_distance: usize,
+) -> bool {
+    let max_distance = match u32::try_from(max_distance) {
+        Ok(distance) => distance,
+        Err(_) => return true,
+    };
+
+    match metric {
+        PrimerDistanceMode::Hamming => {
+            if a.len() != b.len() {
                 return false;
             }
+            hamming(a, b) <= max_distance
+        }
+        PrimerDistanceMode::Levenshtein => levenshtein_simd_k(a, b, max_distance).is_some(),
+    }
+}
+
+fn deduce_levenshtein_primer_end(
+    seq: &[u8],
+    primer: &[u8],
+    max_distance: usize,
+    max_end_from_len: usize,
+) -> Option<usize> {
+    let max_distance_u32 = u32::try_from(max_distance).unwrap_or(u32::MAX);
+    let primer_len = primer.len();
+    let min_end = primer_len.saturating_sub(max_distance);
+    let max_end = primer_len
+        .saturating_add(max_distance)
+        .min(max_end_from_len);
+
+    if min_end > max_end {
+        return None;
+    }
+
+    let mut best: Option<(u32, usize)> = None;
+    for end in min_end..=max_end {
+        let Some(dist) = levenshtein_simd_k(primer, &seq[..end], max_distance_u32) else {
+            continue;
+        };
+
+        let replace = match best {
+            None => true,
+            Some((best_dist, best_end)) => {
+                dist < best_dist
+                    || (dist == best_dist
+                        && (end.abs_diff(primer_len), end)
+                            < (best_end.abs_diff(primer_len), best_end))
+            }
+        };
+
+        if replace {
+            best = Some((dist, end));
         }
     }
-    true
+
+    best.map(|(_, end)| end)
 }
 
 fn parse_r2(
     seq: &[u8],
     primer: &[u8],
+    primer_distance_mode: PrimerDistanceMode,
     primer_max_distance: usize,
     constant_len: usize,
     target_len: usize,
 ) -> Result<Vec<u8>, DropReason> {
-    let needed_len = primer.len() + constant_len + target_len;
-    if seq.len() < needed_len {
-        return Err(DropReason::R2TooShort);
-    }
+    match primer_distance_mode {
+        PrimerDistanceMode::Hamming => {
+            let needed_len = primer.len() + constant_len + target_len;
+            if seq.len() < needed_len {
+                return Err(DropReason::R2TooShort);
+            }
 
-    if !hamming_within(&seq[..primer.len()], primer, primer_max_distance) {
-        return Err(DropReason::PrimerMismatch);
-    }
+            if !primer_distance_within(
+                &seq[..primer.len()],
+                primer,
+                primer_distance_mode,
+                primer_max_distance,
+            ) {
+                return Err(DropReason::PrimerMismatch);
+            }
 
-    let target_start = primer.len() + constant_len;
-    Ok(seq[target_start..target_start + target_len].to_vec())
+            let target_start = primer.len() + constant_len;
+            Ok(seq[target_start..target_start + target_len].to_vec())
+        }
+        PrimerDistanceMode::Levenshtein => {
+            let trailing_len = constant_len + target_len;
+            let Some(max_primer_end_from_len) = seq.len().checked_sub(trailing_len) else {
+                return Err(DropReason::R2TooShort);
+            };
+
+            let min_primer_end = primer.len().saturating_sub(primer_max_distance);
+            if max_primer_end_from_len < min_primer_end {
+                return Err(DropReason::R2TooShort);
+            }
+
+            let primer_end = deduce_levenshtein_primer_end(
+                seq,
+                primer,
+                primer_max_distance,
+                max_primer_end_from_len,
+            )
+            .ok_or(DropReason::PrimerMismatch)?;
+
+            let target_start = primer_end + constant_len;
+            Ok(seq[target_start..target_start + target_len].to_vec())
+        }
+    }
 }
 
 pub fn parse_fastqs(inputs: &ParseInputs) -> ToolResult<ParseResult> {
@@ -289,6 +370,7 @@ pub fn parse_fastqs(inputs: &ParseInputs) -> ToolResult<ParseResult> {
         let target = match parse_r2(
             &r2_record.seq,
             &primer,
+            inputs.primer_distance_mode,
             inputs.primer_max_distance,
             inputs.constant,
             inputs.target_len,
@@ -370,21 +452,129 @@ mod tests {
 
     #[test]
     fn parse_r2_extracts_target() {
-        let target =
-            parse_r2(b"PRIMERCONSTGTA", b"PRIMER", 0, 5, 3).expect("R2 should parse successfully");
+        let target = parse_r2(
+            b"PRIMERCONSTGTA",
+            b"PRIMER",
+            PrimerDistanceMode::Hamming,
+            0,
+            5,
+            3,
+        )
+        .expect("R2 should parse successfully");
         assert_eq!(target, b"GTA".to_vec());
     }
 
     #[test]
     fn parse_r2_detects_primer_mismatch() {
-        let err = parse_r2(b"XRIMERCONSTGTA", b"PRIMER", 0, 5, 3).expect_err("expected mismatch");
+        let err = parse_r2(
+            b"XRIMERCONSTGTA",
+            b"PRIMER",
+            PrimerDistanceMode::Hamming,
+            0,
+            5,
+            3,
+        )
+        .expect_err("expected mismatch");
         assert_eq!(err, DropReason::PrimerMismatch);
     }
 
     #[test]
     fn parse_r2_allows_primer_mismatch_within_distance() {
-        let target = parse_r2(b"XRIMERCONSTGTA", b"PRIMER", 1, 5, 3)
-            .expect("R2 should parse with one primer mismatch allowed");
+        let target = parse_r2(
+            b"XRIMERCONSTGTA",
+            b"PRIMER",
+            PrimerDistanceMode::Hamming,
+            1,
+            5,
+            3,
+        )
+        .expect("R2 should parse with one primer mismatch allowed");
+        assert_eq!(target, b"GTA".to_vec());
+    }
+
+    #[test]
+    fn parse_r2_levenshtein_accepts_shifted_primer() {
+        let target = parse_r2(
+            b"AACGCCGTA",
+            b"ACGT",
+            PrimerDistanceMode::Levenshtein,
+            2,
+            2,
+            3,
+        )
+        .expect("R2 should parse with two edits in levenshtein mode");
+        assert_eq!(target, b"GTA".to_vec());
+    }
+
+    #[test]
+    fn parse_r2_hamming_rejects_shifted_primer() {
+        let err = parse_r2(b"AACGCCGTA", b"ACGT", PrimerDistanceMode::Hamming, 2, 2, 3)
+            .expect_err("shifted primer should fail in hamming mode");
+        assert_eq!(err, DropReason::PrimerMismatch);
+    }
+
+    #[test]
+    fn parse_r2_levenshtein_still_checks_r2_length() {
+        let err = parse_r2(b"AACGCC", b"ACGT", PrimerDistanceMode::Levenshtein, 2, 2, 3)
+            .expect_err("short R2 should fail before primer matching");
+        assert_eq!(err, DropReason::R2TooShort);
+    }
+
+    #[test]
+    fn parse_r2_levenshtein_respects_max_distance() {
+        let err = parse_r2(
+            b"AACGCCGTA",
+            b"ACGT",
+            PrimerDistanceMode::Levenshtein,
+            1,
+            2,
+            3,
+        )
+        .expect_err("primer distance should exceed max edits");
+        assert_eq!(err, DropReason::PrimerMismatch);
+    }
+
+    #[test]
+    fn parse_r2_levenshtein_deduces_boundary_for_primer_indel_example() {
+        let primer = b"CGCCCCATCTTCATCATCACTGAGTACA";
+        let canonical_seq = b"CGCCCCATCTTCATCATCACTGAGTACATGGCCAATGGCTCCCTCCTGAA";
+        let indel_seq = b"CGCCCCATTTCATCATCACTGAGTACATGGCCAATGGCTCCCTCCTGAAC";
+
+        let canonical_target = parse_r2(
+            canonical_seq,
+            primer,
+            PrimerDistanceMode::Levenshtein,
+            1,
+            11,
+            3,
+        )
+        .expect("canonical sequence should parse");
+        assert_eq!(canonical_target, b"TCC".to_vec());
+
+        let indel_target = parse_r2(indel_seq, primer, PrimerDistanceMode::Levenshtein, 1, 11, 3)
+            .expect("indel sequence should parse in levenshtein mode");
+        assert_eq!(indel_target, b"TCC".to_vec());
+        assert_ne!(indel_target, b"CCC".to_vec());
+    }
+
+    #[test]
+    fn parse_r2_hamming_keeps_prior_behavior_on_primer_indel_example() {
+        let err = parse_r2(
+            b"CGCCCCATTTCATCATCACTGAGTACATGGCCAATGGCTCCCTCCTGAAC",
+            b"CGCCCCATCTTCATCATCACTGAGTACA",
+            PrimerDistanceMode::Hamming,
+            1,
+            11,
+            3,
+        )
+        .expect_err("hamming mode should still reject this indel primer");
+        assert_eq!(err, DropReason::PrimerMismatch);
+    }
+
+    #[test]
+    fn parse_r2_hamming_still_accepts_exact_match() {
+        let target = parse_r2(b"ACGTCCGTA", b"ACGT", PrimerDistanceMode::Hamming, 0, 2, 3)
+            .expect("exact hamming match should parse");
         assert_eq!(target, b"GTA".to_vec());
     }
 
@@ -425,6 +615,7 @@ mod tests {
             r2: r2_path.to_string_lossy().into_owned(),
             whitelist: whitelist_path.to_string_lossy().into_owned(),
             primer: "PRIMER".to_string(),
+            primer_distance_mode: PrimerDistanceMode::Hamming,
             primer_max_distance: 0,
             constant: 5,
             umi_len: 4,
@@ -462,6 +653,63 @@ mod tests {
             .as_ref()
             .expect("r1 umi counts should be present");
         assert_eq!(r1_counts.get(&r1_key).copied(), Some(2));
+
+        fs::remove_dir_all(&dir).expect("failed to clean temp dir");
+    }
+
+    #[test]
+    fn parse_fastqs_levenshtein_deduces_target_for_user_indel_example() {
+        let mut dir = std::env::temp_dir();
+        let ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock before unix epoch")
+            .as_nanos();
+        dir.push(format!(
+            "ironthrone-parse-levenshtein-test-{}-{}",
+            std::process::id(),
+            ts
+        ));
+        fs::create_dir_all(&dir).expect("failed to create temp dir");
+
+        let whitelist_path = dir.join("whitelist.txt");
+        let r1_path = dir.join("reads.R1.fastq");
+        let r2_path = dir.join("reads.R2.fastq");
+
+        write_text(&whitelist_path, "ACGT\n");
+        write_text(
+            &r1_path,
+            "@r1/1\nACGTTGCA\n+\nFFFFFFFF\n@r2/1\nACGTTGCA\n+\nFFFFFFFF\n",
+        );
+        write_text(
+            &r2_path,
+            "@r1/2\nCGCCCCATCTTCATCATCACTGAGTACATGGCCAATGGCTCCCTCCTGAA\n+\nFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF\n@r2/2\nCGCCCCATTTCATCATCACTGAGTACATGGCCAATGGCTCCCTCCTGAAC\n+\nFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF\n",
+        );
+
+        let inputs = ParseInputs {
+            r1: r1_path.to_string_lossy().into_owned(),
+            r2: r2_path.to_string_lossy().into_owned(),
+            whitelist: whitelist_path.to_string_lossy().into_owned(),
+            primer: "CGCCCCATCTTCATCATCACTGAGTACA".to_string(),
+            primer_distance_mode: PrimerDistanceMode::Levenshtein,
+            primer_max_distance: 1,
+            constant: 11,
+            umi_len: 4,
+            target_len: 3,
+            barcode_max_distance: 1,
+            emit_r1_umi_counts: false,
+        };
+
+        let result = parse_fastqs(&inputs).expect("parse should succeed");
+        assert_eq!(result.stats.n_in, 2);
+        assert_eq!(result.stats.matched_count, 2);
+        assert_eq!(result.stats.dropped_count, 0);
+
+        let tuple_key = CountKey {
+            barcode: b"ACGT".to_vec(),
+            umi: b"TGCA".to_vec(),
+            target: b"TCC".to_vec(),
+        };
+        assert_eq!(result.tuple_counts.get(&tuple_key).copied(), Some(2));
 
         fs::remove_dir_all(&dir).expect("failed to clean temp dir");
     }
