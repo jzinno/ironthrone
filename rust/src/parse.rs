@@ -215,10 +215,7 @@ fn deduce_levenshtein_primer_end(
     max_distance: usize,
     max_end_from_len: usize,
 ) -> Option<usize> {
-    let max_distance_u32 = match u32::try_from(max_distance) {
-        Ok(distance) => distance,
-        Err(_) => u32::MAX,
-    };
+    let max_distance_u32 = u32::try_from(max_distance).unwrap_or(u32::MAX);
     let primer_len = primer.len();
     let min_end = primer_len.saturating_sub(max_distance);
     let max_end = primer_len
