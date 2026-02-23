@@ -1,4 +1,4 @@
-use clap::{Args, Parser, Subcommand};
+use clap::{Args, Parser, Subcommand, ValueEnum};
 
 use crate::collapse::collapse_counts;
 use crate::io::{
@@ -7,9 +7,24 @@ use crate::io::{
 };
 use crate::parse::parse_fastqs;
 use crate::types::{
-    CollapseStats, CountKey, CountTable, ParseInputs, ParseResult, ParseStats, R1UmiCountTable,
-    R1UmiKey, ToolResult,
+    CollapseStats, CountKey, CountTable, ParseInputs, ParseResult, ParseStats, PrimerDistanceMode,
+    R1UmiCountTable, R1UmiKey, ToolResult,
 };
+
+#[derive(Debug, Clone, Copy, Eq, PartialEq, ValueEnum)]
+enum PrimerDistanceModeArg {
+    Hamming,
+    Levenshtein,
+}
+
+impl From<PrimerDistanceModeArg> for PrimerDistanceMode {
+    fn from(value: PrimerDistanceModeArg) -> Self {
+        match value {
+            PrimerDistanceModeArg::Hamming => PrimerDistanceMode::Hamming,
+            PrimerDistanceModeArg::Levenshtein => PrimerDistanceMode::Levenshtein,
+        }
+    }
+}
 
 #[derive(Args, Debug, Clone)]
 struct ParseInputArgs {
@@ -35,8 +50,16 @@ struct ParseInputArgs {
 
     #[arg(
         long,
+        value_enum,
+        default_value_t = PrimerDistanceModeArg::Hamming,
+        help = "primer distance mode: hamming or levenshtein"
+    )]
+    primer_distance_mode: PrimerDistanceModeArg,
+
+    #[arg(
+        long,
         default_value_t = 0,
-        help = "max primer Hamming distance allowed at start of R2"
+        help = "max primer distance allowed at start of R2 using --primer-distance-mode"
     )]
     primer_max_distance: usize,
 
@@ -74,6 +97,7 @@ impl From<ParseInputArgs> for ParseInputs {
             r2: value.r2,
             whitelist: value.whitelist,
             primer: value.primer,
+            primer_distance_mode: value.primer_distance_mode.into(),
             primer_max_distance: value.primer_max_distance,
             constant: value.constant,
             umi_len: value.umi_len,

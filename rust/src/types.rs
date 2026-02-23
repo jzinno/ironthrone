@@ -43,12 +43,19 @@ pub type TargetCounts = HashMap<Vec<u8>, u64>;
 pub type UmiCounts = HashMap<Vec<u8>, TargetCounts>;
 pub type BarcodeCounts = HashMap<Vec<u8>, UmiCounts>;
 
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+pub enum PrimerDistanceMode {
+    Hamming,
+    Levenshtein,
+}
+
 #[derive(Debug)]
 pub struct ParseInputs {
     pub r1: String,
     pub r2: String,
     pub whitelist: String,
     pub primer: String,
+    pub primer_distance_mode: PrimerDistanceMode,
     pub primer_max_distance: usize,
     pub constant: usize,
     pub umi_len: usize,
