@@ -7,8 +7,7 @@ use std::path::Path;
 use crate::types::{CountKey, CountTable, IO_BUF_CAP, R1UmiCountTable, ToolResult};
 
 pub fn open_read(path: &str) -> ToolResult<Box<dyn BufRead>> {
-    let file =
-        File::open(path).map_err(|err| format!("Failed to open file '{path}': {err}"))?;
+    let file = File::open(path).map_err(|err| format!("Failed to open file '{path}': {err}"))?;
     if path.ends_with(".gz") {
         Ok(Box::new(BufReader::with_capacity(
             IO_BUF_CAP,
