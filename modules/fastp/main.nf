@@ -1,12 +1,11 @@
 process FastP {
     label 'trim'
-    publishDir "${params.out}/fastp", mode: 'symlink'
+    publishDir "${params.out}/${meta.id}/fastp", mode: 'symlink'
     input:
-        path(fastq_r1)
-        path(fastq_r2)
+        tuple val(meta), path(fastq_r1), path(fastq_r2)
     output:
-        tuple path("*.R1.fastp.fastq.gz"), path("*.R2.fastp.fastq.gz"), emit: trimmed
-        path("*.json"), emit: json
+        tuple val(meta), path("*.R1.fastp.fastq.gz"), path("*.R2.fastp.fastq.gz"), emit: trimmed
+        tuple val(meta), path("*.json"), emit: json
         path("*.fastp.html")
         path("*.fastp.failed.fastq.gz")
     script:

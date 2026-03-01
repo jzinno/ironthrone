@@ -4,17 +4,17 @@ process MultiQC {
     input:
         path(files)
     output:
-        path("${params.sample}.multiqc.html"), emit: html
+        path("ironthrone.multiqc.html"), emit: html
     script:
     """
     uv run --with multiqc multiqc \
         --config ${moduleDir}/multiqc.yaml \
         --file-list ${files} \
-        --filename ${params.sample}.multiqc.html
+        --filename ironthrone.multiqc.html
     """
     stub:
     """
     cat ${files}
-    touch ${params.sample}.multiqc.html
+    touch ironthrone.multiqc.html
     """
 }

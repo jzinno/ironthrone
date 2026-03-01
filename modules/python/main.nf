@@ -1,12 +1,12 @@
 process Genotype {
     label 'small'
-    publishDir "${params.out}/genotypes", mode: 'symlink'
+    publishDir "${params.out}/${meta.id}/genotypes", mode: 'symlink'
     input:
-        path(collapsed)
+        tuple val(meta), path(collapsed)
     output:
-        path("${collapsed.simpleName}.genotype.umi_calls.tsv"), emit: umi_calls
-        path("${collapsed.simpleName}.genotype.cell_calls.tsv"), emit: cell_calls
-        path("${collapsed.simpleName}.genotype.summary.tsv"), emit: summary
+        tuple val(meta), path("${collapsed.simpleName}.genotype.umi_calls.tsv"), emit: umi_calls
+        tuple val(meta), path("${collapsed.simpleName}.genotype.cell_calls.tsv"), emit: cell_calls
+        tuple val(meta), path("${collapsed.simpleName}.genotype.summary.tsv"), emit: summary
     script:
     """
     uv run ${moduleDir}/genotype.py \
@@ -23,16 +23,14 @@ process Genotype {
 
 process IronQC {
     label 'small'
-    publishDir "${params.out}/qc", mode: 'symlink'
+    publishDir "${params.out}/${meta.id}/qc", mode: 'symlink'
     input:
-        path(r1_umi_counts)
-        path(collapsed)
-        path(fastp_json)
+        tuple val(meta), path(r1_umi_counts), path(collapsed), path(fastp_json)
     output:
-        path("${r1_umi_counts.simpleName}.qc.ironqc.png"), emit: ironqc_plot
-        path("${r1_umi_counts.simpleName}.qc.ironqc.tsv"), emit: ironqc_table
-        path("${r1_umi_counts.simpleName}.qc.ironqc.summary.tsv"), emit: ironqc_summary
-        path("${r1_umi_counts.simpleName}.qc.ironqc.html"), emit: ironqc_dashboard
+        tuple val(meta), path("${r1_umi_counts.simpleName}.qc.ironqc.png"), emit: ironqc_plot
+        tuple val(meta), path("${r1_umi_counts.simpleName}.qc.ironqc.tsv"), emit: ironqc_table
+        tuple val(meta), path("${r1_umi_counts.simpleName}.qc.ironqc.summary.tsv"), emit: ironqc_summary
+        tuple val(meta), path("${r1_umi_counts.simpleName}.qc.ironqc.html"), emit: ironqc_dashboard
     script:
     """
     uv run ${moduleDir}/ironqc.py \
