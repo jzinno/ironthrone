@@ -1,18 +1,18 @@
 process IronThrone {
     label 'small'
-    publishDir "${params.out}/ironthrone", mode: 'symlink'
+    publishDir "${params.out}/${meta.id}/ironthrone", mode: 'symlink'
     input:
-        tuple path(r1), path(r2)
+        tuple val(meta), path(r1), path(r2), path(barcodes)
     output:
-        path("${r1.simpleName}.parsed.tsv"), emit: parsed
-        path("${r1.simpleName}.collapsed.tsv"), emit: collapsed
-        path("${r1.simpleName}.r1_umi_counts.tsv"), emit: r1_umi_counts
+        tuple val(meta), path("${r1.simpleName}.parsed.tsv"), emit: parsed
+        tuple val(meta), path("${r1.simpleName}.collapsed.tsv"), emit: collapsed
+        tuple val(meta), path("${r1.simpleName}.r1_umi_counts.tsv"), emit: r1_umi_counts
     script:
     """
     ironthrone run \
         --r1 ${r1} \
         --r2 ${r2} \
-        --whitelist ${params.barcodes} \
+        --whitelist ${barcodes} \
         --primer ${params.primer} \
         --primer-distance-mode ${params.primer_distance_mode} \
         --primer-max-distance ${params.primer_max_distance} \

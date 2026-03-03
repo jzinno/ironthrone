@@ -90,11 +90,11 @@ jobs:
       - name: Check expected outputs
         run: |
           set -euo pipefail
-          ls output/ironthrone/*.collapsed.tsv >/dev/null
-          ls output/qc/*.qc.ironqc.html >/dev/null
-          ls output/qc/*.qc.ironqc.tsv >/dev/null
-          ls output/qc/*.qc.ironqc.summary.tsv >/dev/null
-          ls output/multiqc/*.multiqc.html >/dev/null
+          ls output/test/ironthrone/*.collapsed.tsv >/dev/null
+          ls output/test/qc/*.qc.ironqc.html >/dev/null
+          ls output/test/qc/*.qc.ironqc.tsv >/dev/null
+          ls output/test/qc/*.qc.ironqc.summary.tsv >/dev/null
+          ls output/multiqc/ironthrone.multiqc.html >/dev/null
 
       - name: Upload Nextflow diagnostics
         if: always()
