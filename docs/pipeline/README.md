@@ -8,9 +8,9 @@ This document covers the current Nextflow pipeline implementation in this reposi
 
 ## Current Status
 
-The pipeline is under active development. As currently committed, `workflows/ironthrone.nf` contains a placeholder token in the MultiQC input aggregation (`...any others to be added...`), which is a known WIP area.
+The pipeline is under active development. As currently committed, `workflows/ironthrone.nf` supports both single-sample inputs and CSV-driven multi-sample runs.
 
-Everything below describes the intended behavior of the current files and identifies known limitations explicitly.
+MultiQC input aggregation is implemented, but the collected file list currently includes only `FastP` JSON outputs. Everything below describes the behavior of the current files and identifies known limitations explicitly.
 
 ## Workflow Structure
 
@@ -20,13 +20,13 @@ High-level flow:
 2. `IronThrone` parses + UMI-collapses trimmed reads and emits R1 barcode/UMI counts.
 3. `Genotype` calls UMI and cell genotypes from collapsed TSV.
 4. `IronQC` creates sequencing saturation QC from `FastP` JSON + R1 barcode/UMI counts + collapsed mapped counts (including a barcode-rank panel in the HTML dashboard).
-5. `MultiQC` builds a report from a collected file list (currently only wired to FastP JSON output).
+5. `MultiQC` builds a report from a collected file list (currently populated only with `FastP` JSON output).
 
 Logical graph:
 
 ```mermaid
 flowchart TD
-  inputs["params.input_r1 + params.input_r2"] --> fastp["FastP"]
+  inputs["params.sample_sheet or params.input_r1 + params.input_r2"] --> fastp["FastP"]
   fastp --> trimmed["trimmed R1/R2"]
   trimmed --> ironthrone["IronThrone"]
   fastp --> fastp_json["FastP JSON"]
@@ -48,7 +48,7 @@ flowchart TD
 - Key behavior:
   - infers output prefix from `R1` filename
   - runs `fastp` with overrepresentation analysis, poly-X trimming, average quality threshold `20`
-- Published to: `${params.out}/fastp` (symlink mode)
+- Published to: `${params.out}/${meta.id}/fastp` (symlink mode)
 - Outputs:
   - `*.R1.fastp.fastq.gz`, `*.R2.fastp.fastq.gz` (emitted as `trimmed`)
   - `*.json` (emitted as `json`)
@@ -60,7 +60,7 @@ flowchart TD
 - Input: trimmed FASTQ pair from `FastP`
 - Runs:
   - `ironthrone run --r1 ... --r2 ... --whitelist ... --primer ... --primer-distance-mode ... --primer-max-distance ... --constant ... --barcode-max-distance ... --umi-max-distance ... --report-unmatched --report-collapse`
-- Published to: `${params.out}/ironthrone` (symlink mode)
+- Published to: `${params.out}/${meta.id}/ironthrone` (symlink mode)
 - Outputs:
   - `<prefix>.parsed.tsv` (emitted as `parsed`)
   - `<prefix>.collapsed.tsv` (emitted as `collapsed`)
@@ -71,7 +71,7 @@ flowchart TD
 - Input: collapsed TSV from `IronThrone`
 - Runs:
   - `uv run modules/python/genotype.py --input <collapsed> --output-prefix <prefix>`
-- Published to: `${params.out}/genotypes` (symlink mode)
+- Published to: `${params.out}/${meta.id}/genotypes` (symlink mode)
 - Outputs:
   - `<prefix>.genotype.umi_calls.tsv` (emitted as `umi_calls`)
   - `<prefix>.genotype.cell_calls.tsv` (emitted as `cell_calls`)
@@ -85,7 +85,7 @@ flowchart TD
   - `IronThrone` collapsed TSV
 - Runs:
   - `uv run modules/python/ironqc.py --umi-counts <r1_umi_counts> --collapsed <collapsed> --fastp-json <fastp_json> --output-prefix <prefix>`
-- Published to: `${params.out}/qc` (symlink mode)
+- Published to: `${params.out}/${meta.id}/qc` (symlink mode)
 - Outputs:
   - `<prefix>.qc.ironqc.png` (emitted as `ironqc_plot`)
   - `<prefix>.qc.ironqc.tsv` (emitted as `ironqc_table`)
@@ -96,10 +96,10 @@ flowchart TD
 
 - Input: a text file containing one path per line
 - Runs:
-  - `uv run --with multiqc multiqc --config modules/multiqc/multiqc.yaml --file-list <file> --filename <sample>.multiqc.html`
+  - `uv run --with multiqc multiqc --config modules/multiqc/multiqc.yaml --file-list <file> --filename ironthrone.multiqc.html`
 - Published to: `${params.out}/multiqc` (symlink mode)
 - Output:
-  - `${params.sample}.multiqc.html`
+  - `ironthrone.multiqc.html`
 
 ## Parameters (`nextflow.config`)
 
@@ -107,6 +107,7 @@ Current `params` block:
 
 | Parameter | Default | Used by | Notes |
 |---|---|---|---|
+| `sample_sheet` | `null` | workflow input selection | Optional CSV with columns `sample`, `r1`, `r2`, `barcodes`; takes precedence over single-sample params |
 | `input_r1` | `${projectDir}/../test/test.R1.fastq.gz` | `FastP` | Paired-end R1 input |
 | `input_r2` | `${projectDir}/../test/test.R2.fastq.gz` | `FastP` | Paired-end R2 input |
 | `barcodes` | `${projectDir}/../barcodes/example-subset-10Xv3-barcodes.txt` | `IronThrone` | Whitelist passed as `--whitelist` |
@@ -116,7 +117,7 @@ Current `params` block:
 | `constant_len` | `11` | `IronThrone` | Passed as `--constant` |
 | `barcode_max_distance` | `1` | `IronThrone` | Passed as `--barcode-max-distance` |
 | `umi_max_distance` | `1` | `IronThrone` | Passed as `--umi-max-distance` |
-| `sample` | `test` | `MultiQC` | Determines output report filename |
+| `sample` | `test` | workflow input selection | Used as `meta.id` when running in single-sample mode |
 | `out` | `output` | all modules | Root publish directory |
 
 Notes:
@@ -139,9 +140,9 @@ Intended for SLURM + Singularity execution.
   - queue routing: `gpu` if accelerator requested, `bigmem` if memory > 100 GB, else `cpu`
 - Container runtime:
   - Singularity enabled with auto-mounts
-  - image: `docker://zinno/ironthrone:<tag>`
+  - image: `docker://ghcr.io/jzinno/ironthrone:latest`
   - cache dir: `${HOME}/.singularity/singularity_images_nextflow`
-  - bind options currently mount `${projectDir}/..` (with `--nv` when GPU is requested)
+  - bind options currently mount `${projectDir}/..`, enable `--writable-tmpfs`, and set a per-task `UV_CACHE_DIR` (with `--nv` when GPU is requested)
 - Retry/cache behavior:
   - retries on selected exit codes, `maxRetries = 2`, `cache = 'lenient'`
 - Label resources:
@@ -152,10 +153,10 @@ Intended for SLURM + Singularity execution.
 
 Intended for smoke/stub validation.
 
-- `stubRun = true`
 - local executor
 - minimal resources (`cpus=1`, `memory=1 GB`, `time=1h`)
 - Singularity disabled
+- typically used with `-stub-run` for wiring checks (for example in CI)
 
 ### No Profile Specified
 
@@ -167,27 +168,28 @@ With default `--out output`, module publish paths are:
 
 ```text
 output/
-  fastp/
-    *.R1.fastp.fastq.gz
-    *.R2.fastp.fastq.gz
-    *.json
-    *.fastp.html
-    *.fastp.failed.fastq.gz
-  ironthrone/
-    *.parsed.tsv
-    *.collapsed.tsv
-    *.r1_umi_counts.tsv
-  genotypes/
-    *.genotype.umi_calls.tsv
-    *.genotype.cell_calls.tsv
-    *.genotype.summary.tsv
-  qc/
-    *.qc.ironqc.png
-    *.qc.ironqc.tsv
-    *.qc.ironqc.summary.tsv
-    *.qc.ironqc.html
+  <sample>/
+    fastp/
+      *.R1.fastp.fastq.gz
+      *.R2.fastp.fastq.gz
+      *.json
+      *.fastp.html
+      *.fastp.failed.fastq.gz
+    ironthrone/
+      *.parsed.tsv
+      *.collapsed.tsv
+      *.r1_umi_counts.tsv
+    genotypes/
+      *.genotype.umi_calls.tsv
+      *.genotype.cell_calls.tsv
+      *.genotype.summary.tsv
+    qc/
+      *.qc.ironqc.png
+      *.qc.ironqc.tsv
+      *.qc.ironqc.summary.tsv
+      *.qc.ironqc.html
   multiqc/
-    <sample>.multiqc.html
+    ironthrone.multiqc.html
 ```
 
 All module outputs are published as symlinks (`publishDir mode: symlink`).
@@ -236,6 +238,5 @@ This calls `rust/target/release/ironthrone run ...` directly and is useful for q
 
 ## Current Limitations and WIP Notes
 
-1. `workflows/ironthrone.nf` contains a placeholder in `.mix(...)` (`...any others to be added...`), which is an active WIP area for MultiQC input aggregation.
-2. Genotyper thresholds/options are currently hardcoded to `genotype.py` defaults in the module invocation; they are not exposed as pipeline params yet.
-3. MultiQC input collection is currently wired only from `FastP.out.json`; additional pipeline artifacts are not yet added to the file list.
+1. Genotyper thresholds/options are currently hardcoded to `genotype.py` defaults in the module invocation; they are not exposed as pipeline params yet.
+2. MultiQC input collection is currently wired only from `FastP.out.json`; additional pipeline artifacts are not yet added to the file list.
